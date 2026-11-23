@@ -93,6 +93,22 @@ spec:
                     gpuCount:
                       type: integer
                       minimum: 1
+                    replicas:
+                      type: integer
+                      minimum: 0
+                      description: >-
+                        Number of serving replicas. Each replica is one pod
+                        requesting gpusPerReplica GPUs. The hardware resolver
+                        can fill this in when omitted. If it is still omitted
+                        after resolution, Fournos checks a single replica.
+                        Zero replicas place nothing, so the check passes.
+                    gpusPerReplica:
+                      type: integer
+                      minimum: 1
+                      description: >-
+                        GPUs requested by one replica. Defaults to gpuCount
+                        when omitted, for jobs resolved before Forge reported
+                        the replica shape.
                 executionEngine:
                   type: object
                   description: >-
