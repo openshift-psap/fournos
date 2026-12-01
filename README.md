@@ -119,6 +119,7 @@ The operator writes status to `.status`:
 | `lastScheduledTime` | For recurring jobs, the timestamp when the last child job was created |
 | `cluster` | Cluster assigned by Kueue (or `[clusterless]` for clusterless jobs) |
 | `pipelineRun` | Name of the Tekton PipelineRun |
+| `stopReason` | `Preempted` or `Evicted` when Kueue interrupted the job; the job is not restarted automatically |
 | `dashboardURL` | Tekton Dashboard link (if configured) |
 | `message` | Error details on failure |
 
@@ -460,8 +461,8 @@ All settings are read from environment variables with the `FOURNOS_` prefix:
 FournosJob CR ──→ Operator ──→ Resolve Job (e.g. FORGE, patches FournosJob spec) ──→ Kueue Workload ──→ (admission) ──→ Tekton PipelineRun ──→ Execution Engine (e.g. FORGE) ──→ target cluster
 ```
 
-The operator runs as a single-replica Deployment using
-[kopf](https://kopf.dev/). On each `FournosJob`, it:
+The operator runs as a single-replica [kopf](https://kopf.dev/) Deployment
+with a `Recreate` rollout strategy. On each `FournosJob`, it:
 
 1. **Resolves** job requirements by launching a resolve K8s Job (using the configured execution engine image) that populates the FournosJob spec with GPU type/count and secret references
 2. **Creates** a Kueue Workload with the resolved GPU resources (owned by the FournosJob via `ownerReferences`)
@@ -477,6 +478,48 @@ PipelineRun and transitions to `phase=Stopping`. `Stop` uses Tekton's
 the Kueue Workload alive until the PipelineRun finishes, ensuring the
 cluster slot is not released prematurely. Once done, the Workload is
 deleted and the job moves to `phase=Stopped`.
+
+Tekton already runs `finally` tasks after an ordinary task failure. When
+Kueue marks an admitted Workload `Evicted=True`, Fournos uses its existing
+graceful stop path (`CancelledRunFinally`) to stop the PipelineRun and run
+`finally`. It keeps the Workload reservation while the PipelineRun stops,
+then marks the FournosJob `Stopped` with `status.stopReason=Preempted`
+(or `Evicted` for other Kueue eviction reasons). The interrupted job is not
+requeued or resumed.
+
+For an evicted job with a PipelineRun, Fournos releases quota once the run is
+terminal and its designated cleanup `finally` TaskRun succeeds with
+`preemption-cleanup-verified=true`. A Pipeline opts in by declaring
+`fournos.dev/preemption-cleanup-task` (the `finally` task name) and
+`fournos.dev/preemption-cleanup-project` (the eligible Forge project). Fournos
+copies both annotations to matching deployed-image runs. The shared
+`forge-full` Pipeline opts in for RHAIIS, which checks that the job's target
+resources are gone before emitting the result. Forge runs on a Pipeline that
+declares a cleanup task use the `fournos-pipeline` service account. It can read
+PipelineRuns and publish artifact links, active deployment references, and the
+RHAIIS run UUID. The admission policy keeps job lifecycle fields under
+Fournos's control.
+
+If the run has no contract or cleanup cannot be verified, the job stays
+`Stopping` and keeps its reservation. This includes older runs, other Forge
+projects on `forge-full`, and runs using `PULL_NUMBER` or `PULL_PULL_SHA`.
+After confirming the job's Tekton tasks have stopped and its target resources
+are gone, an operator can delete the FournosJob to release its reservation.
+A job evicted before its PipelineRun starts releases the Workload on the next
+reconcile cycle.
+
+Before rolling out eviction handling, apply `manifests/crd.yaml` to persist
+`status.stopReason` and `manifests/rbac/role_fournos.yaml` to let the controller
+read TaskRuns. Install `manifests/rbac/policy_pipeline_reporting.yaml` before
+granting the namespaced reporting permissions in
+`manifests/rbac/role_pipeline_reporter.yaml`. Then install the pipeline
+service account and reader binding and deploy the companion Forge workflow
+before upgrading the controller. The Forge deployment workflow requires an
+administrator to apply the CRD, admission policy, and reporting permissions
+separately. Verify that the pipeline account can pull the Forge image in
+the execution namespace when deploying on OpenShift. The RHAIIS verifier
+needs target-cluster list access across namespaces for the tracked resources
+(including Secrets) and watch access for descendants it waits on.
 
 Deleting a FournosJob automatically cascade-deletes its Workload and
 PipelineRun through Kubernetes owner references.

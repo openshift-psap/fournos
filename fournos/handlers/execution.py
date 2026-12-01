@@ -12,7 +12,12 @@ from datetime import UTC, datetime
 from kubernetes import client
 
 from fournos.core.constants import Phase, Shutdown
-from fournos.core.tekton import TektonClient
+from fournos.core.tekton import (
+    ANNOTATION_PREEMPTION_CLEANUP_TASK,
+    PREEMPTION_CLEANUP_RESULT,
+    PREEMPTION_CLEANUP_SERVICE_ACCOUNT,
+    TektonClient,
+)
 from fournos.settings import settings
 from fournos.state import ctx
 
@@ -26,6 +31,62 @@ from .status import (
 )
 
 logger = logging.getLogger(__name__)
+
+
+def handle_eviction(name, status, patch, eviction):
+    """Stop an evicted job without releasing its Kueue quota yet.
+
+    Kueue keeps the Workload admitted while its owner stops execution.  The
+    Stopping phase and stopReason survive operator restarts; the reservation
+    is released only by reconcile_stopping after cleanup has been verified.
+    """
+    reason = "Preempted" if eviction.get("reason") == "Preempted" else "Evicted"
+    pr = ctx.tekton.get_pipeline_run_or_none(name)
+    conditions = list(status.get("conditions") or [])
+
+    if pr is not None:
+        pr_status, pr_message = TektonClient.extract_status(pr)
+        complete = bool(pr.get("status", {}).get("completionTime"))
+        if (
+            status.get("phase") == Phase.RUNNING
+            and complete
+            and pr_status == "succeeded"
+        ):
+            _finish_success(name, conditions, patch, pr_message)
+            return
+        patch.status["pipelineRun"] = name
+        if (
+            pr_status == "running"
+            and not complete
+            and pr.get("spec", {}).get("status")
+            not in ("Cancelled", "CancelledRunFinally")
+        ):
+            ctx.tekton.cancel_pipeline_run(name, graceful=True)
+        message = f"{reason} by Kueue, waiting for PipelineRun cleanup"
+    else:
+        # A Running job whose PipelineRun disappeared is not proof that its
+        # remote resources are gone.  Preserve that fact for reconciliation.
+        if status.get("phase") == Phase.RUNNING:
+            patch.status["pipelineRun"] = name
+        message = f"{reason} by Kueue, checking whether execution started"
+
+    patch.status["phase"] = Phase.STOPPING
+    patch.status["stopReason"] = reason
+    patch.status["message"] = message
+    if (
+        pr is not None
+        or status.get("pipelineRun")
+        or status.get("phase") == Phase.RUNNING
+    ):
+        set_condition(
+            patch,
+            conditions,
+            COND_PIPELINE_RUN_READY,
+            "False",
+            Phase.STOPPING,
+            message,
+        )
+    logger.info("Job %s: Kueue %s, phase=Stopping", name, reason.lower())
 
 
 def handle_shutdown(name, status, patch, shutdown):
@@ -89,12 +150,21 @@ def handle_shutdown(name, status, patch, shutdown):
 
 
 def reconcile_stopping(name, status, patch):
-    """Poll a cancelled PipelineRun until it finishes, then complete shutdown."""
+    """Finish a stopped run; evictions also require proof of remote cleanup."""
+    evicted = status.get("stopReason") in ("Preempted", "Evicted")
     pr = ctx.tekton.get_pipeline_run_or_none(name)
-    conditions = list(status.get("conditions") or [])
-
     if pr is None:
-        _finish_stop(name, conditions, patch, "PipelineRun not found")
+        if evicted and status.get("pipelineRun"):
+            _hold_evicted_workload(
+                name,
+                status,
+                patch,
+                "PipelineRun is missing; remote cleanup cannot be verified",
+            )
+            return
+        _finish_stop(
+            name, status, patch, "PipelineRun not found", had_pipeline_run=False
+        )
         return
 
     pr_status, pr_message = TektonClient.extract_status(pr)
@@ -105,41 +175,138 @@ def reconcile_stopping(name, status, patch):
         pr_message,
     )
 
-    if pr_status in ("succeeded", "failed"):
-        _finish_stop(name, conditions, patch, pr_message)
+    if evicted:
+        complete = bool(pr.get("status", {}).get("completionTime"))
     else:
-        new_msg = (
-            f"Stopping, waiting for cleanup: {pr_message}"
-            if pr_message
-            else "Stopping, waiting for PipelineRun cleanup"
-        )
+        complete = pr_status in ("succeeded", "failed")
+    if not complete:
+        if evicted:
+            # An admitted job may have created its PipelineRun after eviction.
+            patch.status["pipelineRun"] = name
+            if pr.get("spec", {}).get("status") not in (
+                "Cancelled",
+                "CancelledRunFinally",
+            ):
+                ctx.tekton.cancel_pipeline_run(name, graceful=True)
+            new_msg = (
+                f"{status['stopReason']} by Kueue, waiting for PipelineRun cleanup"
+            )
+            if pr_message:
+                new_msg = f"{new_msg}: {pr_message}"
+        else:
+            new_msg = (
+                f"Stopping, waiting for cleanup: {pr_message}"
+                if pr_message
+                else "Stopping, waiting for PipelineRun cleanup"
+            )
         if status.get("message") != new_msg:
             patch.status["message"] = new_msg
+        return
+
+    if evicted:
+        try:
+            cleanup_verified, detail = _preemption_cleanup_verified(pr)
+        except client.exceptions.ApiException as exc:
+            _hold_evicted_workload(
+                name, status, patch, f"Could not read cleanup TaskRun: {exc.reason}"
+            )
+            return
+        if not cleanup_verified:
+            _hold_evicted_workload(name, status, patch, detail)
+            return
+
+    _finish_stop(name, status, patch, pr_message, had_pipeline_run=True)
 
 
-def _finish_stop(name, conditions, patch, pr_message):
-    """Transition from Stopping to Stopped: delete Workload and set terminal status."""
-    ctx.kueue.delete_workload(name)
-
-    set_terminal_phase(patch, Phase.STOPPED, "Job stopped by user")
-
-    set_condition(
-        patch,
-        conditions,
-        COND_WORKLOAD_ADMITTED,
-        "False",
-        Phase.STOPPED,
-        "Job stopped by user",
+def _preemption_cleanup_verified(pr):
+    """Require a successful, completed TaskRun named by this run's contract."""
+    task_name = (pr.get("metadata", {}).get("annotations") or {}).get(
+        ANNOTATION_PREEMPTION_CLEANUP_TASK
     )
+    if not task_name:
+        return False, "PipelineRun has no preemption cleanup task contract"
+    if (
+        pr.get("spec", {}).get("taskRunTemplate", {}).get("serviceAccountName")
+        != PREEMPTION_CLEANUP_SERVICE_ACCOUNT
+    ):
+        return False, "PipelineRun did not use the scoped Forge service account"
+
+    references = [
+        ref
+        for ref in pr.get("status", {}).get("childReferences", [])
+        if ref.get("pipelineTaskName") == task_name
+        and ref.get("kind", "TaskRun") == "TaskRun"
+        and ref.get("name")
+    ]
+    if not references:
+        return False, f"Cleanup task {task_name} has no TaskRun"
+
+    for ref in references:
+        task_run = ctx.tekton.get_task_run_or_none(ref["name"])
+        if task_run is None or not task_run.get("status", {}).get("completionTime"):
+            continue
+        if any(
+            condition.get("type") == "Succeeded" and condition.get("status") == "True"
+            for condition in task_run.get("status", {}).get("conditions", [])
+        ) and any(
+            result.get("name") == PREEMPTION_CLEANUP_RESULT
+            and result.get("value") == "true"
+            for result in task_run.get("status", {}).get("results", [])
+        ):
+            return True, ""
+
+    return False, f"Cleanup task {task_name} did not verify remote cleanup"
+
+
+def _hold_evicted_workload(name, status, patch, detail):
+    """Surface a cleanup problem while keeping the Kueue reservation."""
+    message = (
+        f"{status['stopReason']} by Kueue; {detail}. Workload reservation retained"
+    )
+    if status.get("message") == message:
+        return
+    patch.status["message"] = message
     set_condition(
         patch,
-        patch.status["conditions"],
+        list(status.get("conditions") or []),
         COND_PIPELINE_RUN_READY,
         "False",
-        Phase.STOPPED,
-        pr_message or "Job stopped by user",
+        "CleanupUnverified",
+        detail,
     )
-    logger.info("Job %s: stopped, phase=Stopped", name)
+    logger.warning("Job %s: %s", name, message)
+
+
+def _finish_stop(name, status, patch, pr_message, *, had_pipeline_run):
+    """Release the Workload and record the reason for stopping."""
+    reason = status.get("stopReason")
+    evicted = reason in ("Preempted", "Evicted")
+    message = f"Job {reason.lower()} by Kueue" if evicted else "Job stopped by user"
+    condition_reason = reason if evicted else Phase.STOPPED
+    ctx.kueue.delete_workload(name)
+    set_terminal_phase(patch, Phase.STOPPED, message)
+    set_condition(
+        patch,
+        list(status.get("conditions") or []),
+        COND_WORKLOAD_ADMITTED,
+        "False",
+        condition_reason,
+        message,
+    )
+    if had_pipeline_run or not evicted:
+        set_condition(
+            patch,
+            patch.status["conditions"],
+            COND_PIPELINE_RUN_READY,
+            "False",
+            condition_reason,
+            (
+                "PipelineRun stopped after verified cleanup"
+                if evicted
+                else pr_message or message
+            ),
+        )
+    logger.info("Job %s: %s, phase=Stopped", name, message)
 
 
 def reconcile_admitted(spec, name, namespace, status, patch, body):
@@ -216,12 +383,24 @@ def reconcile_admitted(spec, name, namespace, status, patch, body):
             return
 
         try:
+            forge_engine = (spec.get("executionEngine") or {}).get("forge") or {}
+            engine_project = (
+                forge_engine.get("project") if isinstance(forge_engine, dict) else None
+            )
+            # A PR checkout can change how it creates target resources.  Its
+            # cleanup cannot claim the deployed-image verification contract.
+            job_env = spec.get("env") or {}
+            allow_cleanup_contract = not (
+                job_env.get("PULL_PULL_SHA") or job_env.get("PULL_NUMBER")
+            )
             ctx.tekton.create_pipeline_run(
                 name=name,
                 pipeline=spec.get("pipeline", "fournos-full"),
                 kubeconfig_secret=kubeconfig_secret,
                 resolved_secrets=resolved_secrets,
                 cluster=cluster,
+                engine_project=engine_project,
+                allow_cleanup_contract=allow_cleanup_contract,
                 owner_ref=owner_ref(body),
             )
             if clusterless:
@@ -230,6 +409,19 @@ def reconcile_admitted(spec, name, namespace, status, patch, body):
                 logger.info(
                     "Job %s: created PipelineRun for target cluster %s", name, cluster
                 )
+        except ValueError as exc:
+            set_terminal_phase(patch, Phase.FAILED, str(exc))
+            set_condition(
+                patch,
+                conditions,
+                COND_PIPELINE_RUN_READY,
+                "False",
+                "InvalidCleanupContract",
+                str(exc),
+            )
+            ctx.kueue.delete_workload(name)
+            logger.error("Job %s: invalid Pipeline cleanup contract: %s", name, exc)
+            return
         except client.exceptions.ApiException as exc:
             if exc.status != 409:
                 set_terminal_phase(
@@ -271,6 +463,21 @@ def reconcile_admitted(spec, name, namespace, status, patch, body):
         )
 
 
+def _finish_success(name, conditions, patch, pr_message):
+    """Record a successful PipelineRun and release its quota."""
+    set_terminal_phase(patch, Phase.SUCCEEDED, "Pipeline completed successfully")
+    set_condition(
+        patch,
+        conditions,
+        COND_PIPELINE_RUN_READY,
+        "True",
+        "Succeeded",
+        pr_message or "Pipeline completed successfully",
+    )
+    ctx.kueue.delete_workload(name)
+    logger.info("Job %s: succeeded", name)
+
+
 def reconcile_running(name, status, patch):
     pr = ctx.tekton.get_pipeline_run_or_none(name)
     conditions = list(status.get("conditions") or [])
@@ -294,17 +501,7 @@ def reconcile_running(name, status, patch):
         "Job %s: PipelineRun status=%s, message=%s", name, pr_status, pr_message
     )
     if pr_status == "succeeded":
-        set_terminal_phase(patch, Phase.SUCCEEDED, "Pipeline completed successfully")
-        set_condition(
-            patch,
-            conditions,
-            COND_PIPELINE_RUN_READY,
-            "True",
-            "Succeeded",
-            pr_message or "Pipeline completed successfully",
-        )
-        ctx.kueue.delete_workload(name)
-        logger.info("Job %s: succeeded", name)
+        _finish_success(name, conditions, patch, pr_message)
     elif pr_status == "failed":
         set_terminal_phase(patch, Phase.FAILED, pr_message or "PipelineRun failed")
         set_condition(
