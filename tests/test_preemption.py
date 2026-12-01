@@ -10,6 +10,7 @@ from datetime import datetime
 import pytest
 
 from fournos.core.constants import Phase
+from fournos.core.tekton import PREEMPTION_CLEANUP_SERVICE_ACCOUNT
 from tests.conftest import (
     NAMESPACE,
     create_job,
@@ -87,6 +88,74 @@ def _job_spec(priority: str) -> dict:
 
 def _timestamp(raw: str) -> datetime:
     return datetime.fromisoformat(raw)
+
+
+def test_pipeline_account_can_publish_reports_without_changing_job_lifecycle(
+    k8s,
+) -> None:
+    name = "test-forge-reporting"
+    create_job(k8s, name, {"shutdown": "Stop"})
+    poll_phase(k8s, name, terminal={Phase.STOPPED})
+
+    def patch_as_pipeline(patch: dict, *, status: bool = False):
+        command = [
+            "kubectl",
+            "-n",
+            NAMESPACE,
+            f"--as=system:serviceaccount:{NAMESPACE}:{PREEMPTION_CLEANUP_SERVICE_ACCOUNT}",
+            "patch",
+            "fournosjob",
+            name,
+            "--type=merge",
+            "-p",
+            json.dumps(patch),
+        ]
+        if status:
+            command.append("--subresource=status")
+        return subprocess.run(command, capture_output=True, text=True, check=False)
+
+    report = {
+        "exportArtifacts": {"url": "https://example.test/artifacts"},
+        "status": {},
+    }
+    patched = patch_as_pipeline(
+        {"status": {"engineStatus": {"forge": report}}}, status=True
+    )
+    assert patched.returncode == 0, patched.stderr
+    deployments = [{"name": "test-model"}]
+    patched = patch_as_pipeline(
+        {"status": {"engineStatus": {"forge": {"relevantDeployments": deployments}}}},
+        status=True,
+    )
+    assert patched.returncode == 0, patched.stderr
+    patched = patch_as_pipeline(
+        {"metadata": {"annotations": {"rhaiis.run-uuid": "run-123"}}}
+    )
+    assert patched.returncode == 0, patched.stderr
+
+    for patch in (
+        {"phase": Phase.RUNNING},
+        {"stopReason": "Preempted"},
+        {"engineStatus": {"forge": {"resolver": {"error": "change"}}}},
+        {"engineStatus": None},
+    ):
+        rejected = patch_as_pipeline({"status": patch}, status=True)
+        assert rejected.returncode != 0
+        assert (
+            "may update only artifact export and relevant deployment status"
+            in rejected.stderr
+        )
+
+    rejected = patch_as_pipeline({"spec": {"shutdown": "Terminate"}})
+    assert rejected.returncode != 0
+    assert "cannot change job spec" in rejected.stderr
+    job = get_job(k8s, name)
+    assert job["metadata"]["annotations"]["rhaiis.run-uuid"] == "run-123"
+    assert job["status"]["engineStatus"]["forge"] == {
+        **report,
+        "relevantDeployments": deployments,
+    }
+    assert job["status"]["phase"] == Phase.STOPPED
 
 
 def test_higher_priority_job_waits_for_evicted_run_cleanup(

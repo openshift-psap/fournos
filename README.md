@@ -495,7 +495,10 @@ terminal and its designated cleanup `finally` TaskRun succeeds with
 copies both annotations to matching deployed-image runs. The shared
 `forge-full` Pipeline opts in for RHAIIS, which checks that the job's target
 resources are gone before emitting the result. Forge runs on a Pipeline that
-declares a cleanup task use the `fournos-pipeline-readonly` service account.
+declares a cleanup task use the `fournos-pipeline` service account. It can read
+PipelineRuns and publish artifact links, active deployment references, and the
+RHAIIS run UUID. The admission policy keeps job lifecycle fields under
+Fournos's control.
 
 If the run has no contract or cleanup cannot be verified, the job stays
 `Stopping` and keeps its reservation. This includes older runs, other Forge
@@ -504,6 +507,19 @@ After confirming the job's Tekton tasks have stopped and its target resources
 are gone, an operator can delete the FournosJob to release its reservation.
 A job evicted before its PipelineRun starts releases the Workload on the next
 reconcile cycle.
+
+Before rolling out eviction handling, apply `manifests/crd.yaml` to persist
+`status.stopReason` and `manifests/rbac/role_fournos.yaml` to let the controller
+read TaskRuns. Install `manifests/rbac/policy_pipeline_reporting.yaml` before
+granting the namespaced reporting permissions in
+`manifests/rbac/role_pipeline_reporter.yaml`. Then install the pipeline
+service account and reader binding and deploy the companion Forge workflow
+before upgrading the controller. The Forge deployment workflow requires an
+administrator to apply the CRD, admission policy, and reporting permissions
+separately. Verify that the pipeline account can pull the Forge image in
+the execution namespace when deploying on OpenShift. The RHAIIS verifier
+needs target-cluster list access across namespaces for the tracked resources
+(including Secrets) and watch access for descendants it waits on.
 
 Deleting a FournosJob automatically cascade-deletes its Workload and
 PipelineRun through Kubernetes owner references.
