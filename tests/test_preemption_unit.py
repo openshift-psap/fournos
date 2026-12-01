@@ -483,13 +483,15 @@ def test_pipeline_run_rejects_cleanup_contract_outside_finally() -> None:
     assert api.created_body is None
 
 
-def test_pipeline_run_claims_cleanup_contract_for_any_forge_project() -> None:
+@pytest.mark.parametrize("declared_project", [CLEANUP_PROJECT, None])
+def test_pipeline_run_without_matching_project_does_not_claim_cleanup_contract(
+    declared_project: str | None,
+) -> None:
+    pipeline_annotations = {ANNOTATION_PREEMPTION_CLEANUP_TASK: CLEANUP_TASK}
+    if declared_project is not None:
+        pipeline_annotations[ANNOTATION_PREEMPTION_CLEANUP_PROJECT] = declared_project
     pipeline = {
-        "metadata": {
-            "annotations": {
-                ANNOTATION_PREEMPTION_CLEANUP_TASK: CLEANUP_TASK,
-            }
-        },
+        "metadata": {"annotations": pipeline_annotations},
         "spec": {"finally": [{"name": CLEANUP_TASK}]},
     }
     api = FakeTektonApi(pipeline)
@@ -503,9 +505,10 @@ def test_pipeline_run_claims_cleanup_contract_for_any_forge_project() -> None:
         engine_project="llm_d",
     )
 
+    assert api.created_body is not None
     annotations = api.created_body["metadata"]["annotations"]
-    assert annotations[ANNOTATION_PREEMPTION_CLEANUP_TASK] == CLEANUP_TASK
-    assert annotations[ANNOTATION_PREEMPTION_CLEANUP_PROJECT] == "llm_d"
+    assert ANNOTATION_PREEMPTION_CLEANUP_TASK not in annotations
+    assert ANNOTATION_PREEMPTION_CLEANUP_PROJECT not in annotations
     assert (
         api.created_body["spec"]["taskRunTemplate"]["serviceAccountName"]
         == PREEMPTION_CLEANUP_SERVICE_ACCOUNT

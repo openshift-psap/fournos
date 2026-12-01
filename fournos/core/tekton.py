@@ -70,10 +70,14 @@ class TektonClient:
         declared_cleanup_task = pipeline_annotations.get(
             ANNOTATION_PREEMPTION_CLEANUP_TASK
         )
-        cleanup_supported = bool(declared_cleanup_task and engine_project)
+        declared_cleanup_project = pipeline_annotations.get(
+            ANNOTATION_PREEMPTION_CLEANUP_PROJECT
+        )
         cleanup_task = (
             declared_cleanup_task
-            if cleanup_supported and allow_cleanup_contract
+            if allow_cleanup_contract
+            and engine_project
+            and engine_project == declared_cleanup_project
             else None
         )
         if cleanup_task:
@@ -161,10 +165,9 @@ class TektonClient:
                 ],
             },
         }
-        if cleanup_supported:
-            # The default Tekton SA may be able to patch PipelineRuns. All
-            # jobs eligible for this contract, including PR runs that do not
-            # claim it, must use a read-only SA instead.
+        if declared_cleanup_task and engine_project:
+            # Keep every Forge run on this Pipeline read-only, including
+            # projects and PR checkouts that cannot claim cleanup proof.
             body["spec"]["taskRunTemplate"]["serviceAccountName"] = (
                 PREEMPTION_CLEANUP_SERVICE_ACCOUNT
             )

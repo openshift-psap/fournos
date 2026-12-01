@@ -487,30 +487,22 @@ then marks the FournosJob `Stopped` with `status.stopReason=Preempted`
 (or `Evicted` for other Kueue eviction reasons). The interrupted job is not
 requeued or resumed.
 
-If a PipelineRun exists, Fournos releases the reservation only after
-the PipelineRun is terminal and a declared cleanup `finally` TaskRun has
-succeeded with the result `preemption-cleanup-verified=true`. The Pipeline
-must declare `fournos.dev/preemption-cleanup-task` (the `finally` task name).
-Fournos copies that task and the job's Forge project to the PipelineRun when
-it starts. If the contract is
-missing, the TaskRun fails, or cleanup cannot be verified, the job stays
-`Stopping` and the Workload remains reserved for investigation; the
-higher-priority replacement remains queued. The shared `forge-full` pipeline
-declares the contract for every Forge project. A successful deployed-image
-post-cleanup TaskRun provides the common cleanup proof; RHAIIS additionally
-checks target resources before emitting it. Projects without a working
-post-cleanup phase or jobs using a pipeline without a declared cleanup task
-remain held for manual verification. Jobs
-using `PULL_NUMBER` or `PULL_PULL_SHA` run PR code and do not claim the
-deployed-image cleanup contract, so their reservation stays held for manual
-verification if they are evicted. Both source modes on a contracted pipeline use the
-`fournos-pipeline-readonly` Tekton service account, which may read the
-FournosJob and PipelineRun but cannot patch the cleanup contract. After
-manually confirming that a PR run has no target resources left, an operator
-can delete its FournosJob; the owned Workload is then cascade-deleted to
-release the reservation.
-A job
-evicted before its PipelineRun starts releases the Workload on the next
+For an evicted job with a PipelineRun, Fournos releases quota once the run is
+terminal and its designated cleanup `finally` TaskRun succeeds with
+`preemption-cleanup-verified=true`. A Pipeline opts in by declaring
+`fournos.dev/preemption-cleanup-task` (the `finally` task name) and
+`fournos.dev/preemption-cleanup-project` (the eligible Forge project). Fournos
+copies both annotations to matching deployed-image runs. The shared
+`forge-full` Pipeline opts in for RHAIIS, which checks that the job's target
+resources are gone before emitting the result. Forge runs on a Pipeline that
+declares a cleanup task use the `fournos-pipeline-readonly` service account.
+
+If the run has no contract or cleanup cannot be verified, the job stays
+`Stopping` and keeps its reservation. This includes older runs, other Forge
+projects on `forge-full`, and runs using `PULL_NUMBER` or `PULL_PULL_SHA`.
+After confirming the job's Tekton tasks have stopped and its target resources
+are gone, an operator can delete the FournosJob to release its reservation.
+A job evicted before its PipelineRun starts releases the Workload on the next
 reconcile cycle.
 
 Deleting a FournosJob automatically cascade-deletes its Workload and
