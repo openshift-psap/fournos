@@ -58,12 +58,14 @@ fournos_deploy:
     - manifests/rbac/clusterrole_fournos.yaml # will be skipped
     - manifests/rbac/rolebinding_fournos.yaml
     - manifests/rbac/role_fournos.yaml
-    - manifests/rbac/sa_pipeline_readonly.yaml
+    - manifests/rbac/sa_pipeline.yaml
     - manifests/rbac/role_pipeline_reader.yaml
     - manifests/rbac/rolebinding_pipeline_reader.yaml
+    # Install the cluster-wide policy and the namespaced reporting binding
+    # separately, in that order, before deploying the controller.
 
     crd:
-    - manifests/crd.yaml # will be skipped
+    - manifests/crd.yaml # Apply separately before rollout to persist status.stopReason.
 
     kueue:
     - config/kueue-config.yaml

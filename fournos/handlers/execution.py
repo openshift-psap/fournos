@@ -45,11 +45,19 @@ def handle_eviction(name, status, patch, eviction):
     conditions = list(status.get("conditions") or [])
 
     if pr is not None:
+        pr_status, pr_message = TektonClient.extract_status(pr)
+        complete = bool(pr.get("status", {}).get("completionTime"))
+        if (
+            status.get("phase") == Phase.RUNNING
+            and complete
+            and pr_status == "succeeded"
+        ):
+            _finish_success(name, conditions, patch, pr_message)
+            return
         patch.status["pipelineRun"] = name
-        pr_status, _ = TektonClient.extract_status(pr)
         if (
             pr_status == "running"
-            and not pr.get("status", {}).get("completionTime")
+            and not complete
             and pr.get("spec", {}).get("status")
             not in ("Cancelled", "CancelledRunFinally")
         ):
@@ -221,7 +229,7 @@ def _preemption_cleanup_verified(pr):
         pr.get("spec", {}).get("taskRunTemplate", {}).get("serviceAccountName")
         != PREEMPTION_CLEANUP_SERVICE_ACCOUNT
     ):
-        return False, "PipelineRun did not use the restricted cleanup service account"
+        return False, "PipelineRun did not use the scoped Forge service account"
 
     references = [
         ref
@@ -455,6 +463,21 @@ def reconcile_admitted(spec, name, namespace, status, patch, body):
         )
 
 
+def _finish_success(name, conditions, patch, pr_message):
+    """Record a successful PipelineRun and release its quota."""
+    set_terminal_phase(patch, Phase.SUCCEEDED, "Pipeline completed successfully")
+    set_condition(
+        patch,
+        conditions,
+        COND_PIPELINE_RUN_READY,
+        "True",
+        "Succeeded",
+        pr_message or "Pipeline completed successfully",
+    )
+    ctx.kueue.delete_workload(name)
+    logger.info("Job %s: succeeded", name)
+
+
 def reconcile_running(name, status, patch):
     pr = ctx.tekton.get_pipeline_run_or_none(name)
     conditions = list(status.get("conditions") or [])
@@ -478,17 +501,7 @@ def reconcile_running(name, status, patch):
         "Job %s: PipelineRun status=%s, message=%s", name, pr_status, pr_message
     )
     if pr_status == "succeeded":
-        set_terminal_phase(patch, Phase.SUCCEEDED, "Pipeline completed successfully")
-        set_condition(
-            patch,
-            conditions,
-            COND_PIPELINE_RUN_READY,
-            "True",
-            "Succeeded",
-            pr_message or "Pipeline completed successfully",
-        )
-        ctx.kueue.delete_workload(name)
-        logger.info("Job %s: succeeded", name)
+        _finish_success(name, conditions, patch, pr_message)
     elif pr_status == "failed":
         set_terminal_phase(patch, Phase.FAILED, pr_message or "PipelineRun failed")
         set_condition(

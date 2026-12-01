@@ -19,7 +19,7 @@ ANNOTATION_RESOLVE_IMAGE = "fournos.dev/resolve-image"
 ANNOTATION_PREEMPTION_CLEANUP_TASK = "fournos.dev/preemption-cleanup-task"
 ANNOTATION_PREEMPTION_CLEANUP_PROJECT = "fournos.dev/preemption-cleanup-project"
 PREEMPTION_CLEANUP_RESULT = "preemption-cleanup-verified"
-PREEMPTION_CLEANUP_SERVICE_ACCOUNT = "fournos-pipeline-readonly"
+PREEMPTION_CLEANUP_SERVICE_ACCOUNT = "fournos-pipeline"
 
 
 def _build_secrets_volume(resolved: list[ResolvedSecret]) -> dict:
@@ -166,8 +166,8 @@ class TektonClient:
             },
         }
         if declared_cleanup_task and engine_project:
-            # Keep every Forge run on this Pipeline read-only, including
-            # projects and PR checkouts that cannot claim cleanup proof.
+            # All source modes use the same account. Scheduling writes are
+            # separate from the report fields allowed by admission policy.
             body["spec"]["taskRunTemplate"]["serviceAccountName"] = (
                 PREEMPTION_CLEANUP_SERVICE_ACCOUNT
             )

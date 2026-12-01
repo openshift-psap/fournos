@@ -7,6 +7,6 @@ roleRef:
   kind: Role
   name: fournos-pipeline-reader
 subjects:
-  # PR code runs under this SA, so it may inspect but not patch PipelineRuns.
+  # PipelineRun access is read-only for both deployed and PR checkouts.
   - kind: ServiceAccount
-    name: fournos-pipeline-readonly
+    name: fournos-pipeline

@@ -1,0 +1,21 @@
+# Install policy_pipeline_reporting.yaml before binding these permissions.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: fournos-pipeline-reporter
+rules:
+  - apiGroups: ["fournos.dev"]
+    resources: ["fournosjobs", "fournosjobs/status"]
+    verbs: ["patch"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: fournos-pipeline-reporter
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: fournos-pipeline-reporter
+subjects:
+  - kind: ServiceAccount
+    name: fournos-pipeline

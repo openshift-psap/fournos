@@ -251,6 +251,21 @@ def test_running_eviction_cancels_gracefully_and_keeps_quota(clients) -> None:
     assert kueue.deleted == []
 
 
+def test_eviction_observed_after_pipeline_success_finishes_normally(clients) -> None:
+    kueue, tekton = clients
+    tekton.pipeline_run = _pipeline_run(completed=True, cleanup_annotation=False)
+    tekton.pipeline_run["status"]["conditions"][0].update(
+        status="True", reason="Succeeded", message="Tasks completed"
+    )
+
+    result = _reconcile({"phase": Phase.RUNNING, "pipelineRun": NAME, "conditions": []})
+
+    assert result["phase"] == Phase.SUCCEEDED
+    assert "stopReason" not in result
+    assert tekton.cancelled == []
+    assert kueue.deleted == [NAME]
+
+
 def test_late_pipeline_run_is_cancelled_before_release(clients) -> None:
     kueue, tekton = clients
 
@@ -515,7 +530,7 @@ def test_pipeline_run_without_matching_project_does_not_claim_cleanup_contract(
     )
 
 
-def test_pr_run_uses_readonly_account_without_contract() -> None:
+def test_pr_run_uses_scoped_account_without_contract() -> None:
     pipeline = {
         "metadata": {
             "annotations": {

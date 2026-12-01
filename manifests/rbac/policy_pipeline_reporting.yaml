@@ -1,0 +1,85 @@
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: fournos-pipeline-reporting
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+      - apiGroups: ["fournos.dev"]
+        apiVersions: ["v1"]
+        operations: ["UPDATE"]
+        resources: ["fournosjobs", "fournosjobs/status"]
+        scope: Namespaced
+  matchConditions:
+    - name: forge-pipeline-account
+      expression: >-
+        request.userInfo.username ==
+        'system:serviceaccount:' + request.namespace + ':fournos-pipeline'
+  variables:
+    - name: statusRequest
+      expression: "has(request.subResource) && request.subResource == 'status'"
+    - name: beforeStatus
+      expression: "has(oldObject.status) ? dyn(oldObject.status) : {}"
+    - name: afterStatus
+      expression: "has(object.status) ? dyn(object.status) : {}"
+    - name: beforeEngine
+      expression: "'engineStatus' in variables.beforeStatus ? variables.beforeStatus.engineStatus : {}"
+    - name: afterEngine
+      expression: "'engineStatus' in variables.afterStatus ? variables.afterStatus.engineStatus : {}"
+    - name: beforeForge
+      expression: "'forge' in variables.beforeEngine ? variables.beforeEngine.forge : {}"
+    - name: afterForge
+      expression: "'forge' in variables.afterEngine ? variables.afterEngine.forge : {}"
+    - name: forgeFields
+      expression: "['exportArtifacts', 'relevantDeployments']"
+    - name: beforeAnnotations
+      expression: "has(oldObject.metadata.annotations) ? oldObject.metadata.annotations : {}"
+    - name: afterAnnotations
+      expression: "has(object.metadata.annotations) ? object.metadata.annotations : {}"
+  validations:
+    - expression: >-
+        object.spec == oldObject.spec &&
+        (has(object.metadata.labels) ? object.metadata.labels : {}) ==
+          (has(oldObject.metadata.labels) ? oldObject.metadata.labels : {}) &&
+        (has(object.metadata.finalizers) ? object.metadata.finalizers : []) ==
+          (has(oldObject.metadata.finalizers) ? oldObject.metadata.finalizers : []) &&
+        (has(object.metadata.ownerReferences) ? object.metadata.ownerReferences : []) ==
+          (has(oldObject.metadata.ownerReferences) ? oldObject.metadata.ownerReferences : [])
+      message: Forge pipeline reports cannot change job spec, labels, finalizers, or ownership.
+    - expression: >-
+        variables.statusRequest
+        ? variables.beforeAnnotations == variables.afterAnnotations
+        : variables.beforeAnnotations.all(key,
+            key == 'rhaiis.run-uuid' || key in variables.afterAnnotations) &&
+          variables.afterAnnotations.all(key,
+            key == 'rhaiis.run-uuid' ||
+            (key in variables.beforeAnnotations &&
+             variables.afterAnnotations[key] == variables.beforeAnnotations[key]))
+      message: Forge pipelines may update only the RHAIIS run UUID annotation.
+    # Older Forge checkouts also initialize engineStatus.forge.status to {}.
+    - expression: >-
+        variables.statusRequest
+        ? variables.beforeStatus.all(key, key == 'engineStatus' || key in variables.afterStatus) &&
+          variables.afterStatus.all(key, key == 'engineStatus' ||
+            (key in variables.beforeStatus &&
+             variables.afterStatus[key] == variables.beforeStatus[key])) &&
+          variables.beforeEngine.all(key, key == 'forge' || key in variables.afterEngine) &&
+          variables.afterEngine.all(key, key == 'forge' ||
+            (key in variables.beforeEngine &&
+             variables.afterEngine[key] == variables.beforeEngine[key])) &&
+          variables.beforeForge.all(key, key in variables.forgeFields || key in variables.afterForge) &&
+          variables.afterForge.all(key, key in variables.forgeFields ||
+            (key == 'status' && !(key in variables.beforeForge) && variables.afterForge[key] == {}) ||
+            (key in variables.beforeForge &&
+             variables.afterForge[key] == variables.beforeForge[key]))
+        : variables.beforeStatus == variables.afterStatus
+      message: Forge pipelines may update only artifact export and relevant deployment status.
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: fournos-pipeline-reporting
+spec:
+  policyName: fournos-pipeline-reporting
+  validationActions: [Deny]
