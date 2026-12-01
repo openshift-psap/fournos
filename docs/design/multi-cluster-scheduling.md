@@ -12,7 +12,7 @@ To ensure benchmark validity without mandating custom scheduler daemons or admis
 
 The architectural specification defines three primary operational invariants (with their current enforcement boundaries and dependencies detailed in Section 4):
 1. **Dual-Contract Exclusivity**: A cluster is admitted to either a single exclusive workload (locking the entire hardware slot pool) or multiple fractional shared workloads bounded by aggregate physical GPU capacity.
-2. **Quarantine-and-Reroute Resilience**: If a target cluster becomes unreachable, its quota is dynamically zeroed in Kueue, and pending pool-scoped workloads are automatically rerouted to healthy sibling clusters without dropping jobs.
+2. **Quarantine-and-Reroute Resilience**. If a target cluster becomes unreachable, Hearth zeros its cluster-slot quota. Kueue can place unpinned jobs on other eligible clusters. Pinned jobs can use named alternatives when the submitter opts in.
 3. **Fail-Closed Preemption Handoff**: When a running virtual workload is evicted by Kueue to admit a higher-priority job, the active Tekton execution is gracefully canceled (`CancelledRunFinally`), and the quota reservation is held until target-side cleanup tasks verify accelerator deallocation (`preemption-cleanup-verified`).
 
 ---
@@ -31,7 +31,7 @@ Where:
 * $\mathcal{E}$: Inference serving engine runtime and release tag (e.g., `vLLM v0.22.0`, `SGLang v0.4.1`, `TensorRT-LLM v0.12.0`).
 * $\pi = \langle \pi_{\text{TP}}, \pi_{\text{PP}} \rangle$: Parallelism degrees, where $\pi_{\text{TP}}$ is the tensor parallel degree and $\pi_{\text{PP}}$ is the pipeline parallel degree.
 * $\mathcal{W} = \langle s^{\text{in}}, s^{\text{out}}, \lambda, \mathcal{D} \rangle$: Workload traffic specification denoting prompt token length $s^{\text{in}}$, generation token length $s^{\text{out}}$, client arrival request rate $\lambda$, and traffic distribution $\mathcal{D}$ (constant, Poisson, or bursty).
-* $\mathcal{P}$: Placement constraint, either a named cluster $c \in \mathcal{C}$ or a fungible GPU pool identifier $P_p$.
+* $\mathcal{P}$: Placement constraint, which can include a named primary cluster $c \in \mathcal{C}$ and an optional set of fallback clusters $F_j$. Unpinned jobs can use any eligible cluster.
 * $x \in \{\text{shared}, \text{exclusive}\}$: Hardware isolation contract mode.
 
 ### 2.2 Pre-Admission Demand Derivation
@@ -52,15 +52,15 @@ Where:
 
 Let $\mathcal{C} = \{C_1, \dots, C_N\}$ denote the managed fleet of remote target GPU clusters. For each cluster $c \in \mathcal{C}$ and accelerator flavor $g$, Hearth probes physical allocatable GPU capacity $K_{c,g}(t)$ at time $t$ using read-only API credentials.
 
-Hearth monitors cluster health via periodic active probes with a per-probe timeout of $10\,\text{s}$, executed at the cluster's configured discovery interval. Any failed discovery — network timeout, API error, or rejected credential — increments the failure counter. Let $f_c(t)$ denote the count of consecutive probe failures at time $t$. The dynamic health indicator $H_c(t)$ with a failure threshold $\theta_{\text{fail}} = 5$ (a $50\,\text{s}$ detection window at a $10\,\text{s}$ probe cadence) is:
+Hearth probes for cluster health according to the configured discovery interval and timeout. Each failed discovery increments the failure counter. Let $f_c(t)$ denote the consecutive failures and $\theta_{\text{fail}} = 5$ the threshold for marking a cluster unreachable.
 
 $$H_c(t) = \mathbf{1}(f_c(t) < \theta_{\text{fail}})$$
 
-Active GPU admission quota $Q_{c,g}(t)$ and synthetic slot capacity $S_c(t)$ exposed to the central Kueue `ClusterQueue` are:
+The GPU admission quota $Q_{c,g}(t)$ reflects the latest successful discovery, and synthetic slot capacity $S_c(t)$ gates new admissions.
 
-$$Q_{c,g}(t) = K_{c,g}(t) \cdot H_c(t), \qquad S_c(t) = 100 \cdot H_c(t)$$
+$$Q_{c,g}(t) = K_{c,g}(t), \qquad S_c(t) = 100 \cdot H_c(t)$$
 
-Upon health-check failure ($H_c(t) = 0$), both the accelerator quota and slot capacity are immediately clamped to 0 ($Q_{c,g} \to 0, S_c \to 0$).
+Hearth records the outage in `FournosCluster.status.kubeconfigStatus` and reconciles $S_c$ to zero. Every Fournos Workload requests at least one cluster slot. The slot gate assumes the queue has no source of borrowed slots. After a successful probe, Hearth refreshes the GPU quota and restores the slot quota before reporting recovery.
 
 ### 2.4 Dual-Contract Admissibility Condition
 
@@ -83,12 +83,9 @@ $$P_p(g) = \{ c \in \mathcal{C} \mid \text{nodeLabels}(c)[\texttt{fournos.dev/gp
 
 Kueue admits a pool workload atomically to exactly one member $c^* \in P_p(g)$ with sufficient capacity; quota is never split across clusters.
 
-When an outage occurs on cluster $c$ ($H_c(t) = 0$):
-* Pending pool-scoped jobs are admitted to surviving healthy pool members automatically by Kueue without controller intervention.
-* For pending jobs explicitly pinned to cluster $c$ with a non-zero accelerator request ($r_{j,g} > 0$), Fournos clears the cluster pin on the pending virtual `Workload`, allowing Kueue to re-admit the workload across any compatible cluster with sufficient quota:
-  $$\text{Redirect}(j, c) \mapsto c' \in \mathcal{C} \setminus \{c\} \quad \text{s.t.} \quad Q_{c',g}(t) - \sum_{k \in A_{c'}(t)} r_{k,g} \ge r_{j,g}$$
-  Redirection is bounded by a per-job redistribution budget $\theta_{\text{redist}} = 3$, and a job is never redirected away from the same source cluster twice: Fournos records the source in `redirectedFrom` and suppresses a repeat redirect from it. A job's pin is fixed at submission and a resolved job enters `Pending` once, so the current lifecycle performs at most one controller-driven redirect per job; the counter is retained for a future requeue path and is not reset when a cluster recovers. Once the budget is exhausted, the job stays queued on its pinned cluster and surfaces through the normal pending-reason conditions rather than failing. Lock-only jobs (exclusive slot without an accelerator request) have no target-agnostic equivalent and remain queued until the pinned cluster recovers.
-  Because Kueue disallows in-place mutation of `podSets` on active Workload objects, Fournos safely recreates or updates the pending unadmitted virtual Workload's flavor requirements without perturbing active quota reservations of running jobs.
+When an outage occurs on a target cluster ($H_c(t) = 0$), Kueue can admit unpinned jobs to other eligible flavors. A pinned job stays queued for its `spec.cluster` unless the submitter provided a nonempty `spec.fallbackClusters` set $F_j$.
+
+For an opted-in job awaiting quota, Fournos updates the existing virtual `Workload` to accept only the clusters in $F_j$. Kueue applies the same resource and slot requirements to that set. Fournos restores the primary pin on pending Workloads when Hearth reports recovery. Version-checked updates allow placement changes only while a Workload has no quota reservation. Lock-only jobs always retain their exact target.
 
 ---
 
@@ -132,7 +129,7 @@ The guarantees in Sections 2 and 3 hold within the following scope. Each item is
 * **Demand is trusted, not verified.** The request $r_{j,g}$ is derived from the job specification, but execution never asserts that the deployed service requests the same GPU count. Users may supply `spec.hardware` directly, and a failed derivation records an error while exiting successfully, leaving a slot-only job that Kueue may place on any cluster with a free slot. The divergence surfaces as a deployment failure; the per-run DCGM telemetry retained in the artifact bundle makes it visible after the fact.
 * **Credentials are split by purpose.** Discovery uses a read-only service-account kubeconfig. Execution uses a separate credential scoped to the namespaces Forge deploys into, injected into the Tekton task and never stored on the target. Concentrating both on the management cluster is a deliberate trade-off: a compromise there reaches every target cluster.
 * **Preemption is bound in one direction.** An eviction cancels the pipeline gracefully, and the reservation is released only after verified cleanup. A worker-side failure that Kueue cannot see releases the reservation only through the pipeline's own failure handling; translating it into an immediate release is future work.
-* **Quarantine affects pending work only.** A pipeline already running on a cluster that becomes unreachable runs to completion or network timeout. Quarantine reroutes pending jobs; it does not cancel running ones.
+* **Quarantine affects new admissions.** A pipeline already running on a cluster that becomes unreachable runs to completion or network timeout. Opt-in fallback applies before Kueue reserves quota.
 * **Cleanup proof is opt-in.** The fail-closed release gate applies to pipelines that declare the contracted cleanup task and emit `preemption-cleanup-verified`. A run that produces no proof does not pass the gate.
 * **Admission is eventually consistent.** Hearth, Fournos, and Kueue reconcile on independent timers, so a quota value read during admission may be up to one discovery interval old. A job admitted in the window between a cluster failing and Hearth zeroing its quota is left to its pipeline's failure handling; quarantine governs subsequent admissions.
 
@@ -149,7 +146,6 @@ Require:
   Queue of submitted jobs Q
   Target cluster fleet C
   Failure threshold theta_fail = 5
-  Redirection threshold theta_redist = 3
   Initial allocatable capacity K_{c,g} = 0 for all c in C, flavor g
 
 Ensure:
@@ -166,10 +162,10 @@ Ensure:
 7:          K_{c,g} = allocatable           // Update to latest successfully observed capacity
 8:          f_c = 0
 9:      else
-10:         f_c = f_c + 1                   // Retain last known K_{c,g} until quarantined
+10:         f_c = f_c + 1                   // Retain last known K_{c,g}
 11:     end if
 12:     H_c = (f_c < theta_fail) ? 1 : 0
-13:     Q_{c,g} = K_{c,g} * H_c              // Active GPU quota clamped to 0 on failure
+13:     Q_{c,g} = K_{c,g}                    // Latest discovered GPU quota
 14:     S_c = 100 * H_c                      // Slot quota clamped to 0 on failure
 15:     ReconcileKueueResourceFlavor(c, Q_{c,g}, S_c)
 16: end for
@@ -184,13 +180,13 @@ Ensure:
 25:         j.state = "Pending"
 26:     end if
 27: 
-28:     // Outage failover: redirect pending, pinned work if its target is quarantined
-29:     if j.pinned != NULL and j.redirectedFrom != j.pinned
-30:        and j.state == "Pending" and H_{j.pinned} == 0
-31:        and r_{j,g} > 0 and j.reroutes < theta_redist then
-32:         UnpinTargetFlavor(W_j)           // Allows Kueue to re-admit across healthy flavor
-33:         j.redirectedFrom = j.pinned      // Do not redirect away from the same source twice
-34:         j.reroutes = j.reroutes + 1
+28:     // Reconcile placement before Kueue reserves quota.
+29:     if j.pinned != NULL and j.state == "Pending" and not HasQuotaReservation(W_j) then
+30:         if H_{j.pinned} == 0 and j.fallbackClusters is nonempty then
+31:             SetEligibleFlavors(W_j, j.fallbackClusters)
+32:         else
+33:             SetEligibleFlavors(W_j, {j.pinned})
+34:         end if
 35:     end if
 36: end for
 37: 

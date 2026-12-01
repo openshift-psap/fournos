@@ -95,9 +95,23 @@ def on_create(spec, name, namespace, status, patch, body):
         return
 
     cluster = spec.get("cluster")
+    fallback_clusters = spec.get("fallbackClusters") or []
     exclusive = spec["exclusive"]
     lock_only = is_lock_only(spec)
     clusterless = spec.get("clusterless", False)
+
+    if fallback_clusters and (not cluster or lock_only or clusterless):
+        set_terminal_phase(
+            patch,
+            Phase.FAILED,
+            "fallbackClusters requires a cluster and an execution job",
+        )
+        return
+    if cluster in fallback_clusters:
+        set_terminal_phase(
+            patch, Phase.FAILED, "fallbackClusters must exclude the primary cluster"
+        )
+        return
 
     if lock_only and not cluster:
         set_terminal_phase(
@@ -159,6 +173,14 @@ def on_create(spec, name, namespace, status, patch, body):
             return
         if cluster not in known_flavors:
             set_terminal_phase(patch, Phase.FAILED, f"Cluster '{cluster}' not found")
+            return
+        unknown_fallbacks = sorted(set(fallback_clusters) - known_flavors)
+        if unknown_fallbacks:
+            set_terminal_phase(
+                patch,
+                Phase.FAILED,
+                f"Fallback clusters not found: {', '.join(unknown_fallbacks)}",
+            )
             return
 
     if exclusive:
@@ -444,59 +466,6 @@ def _pending_status(
     return user_msg, log_msg
 
 
-def _redirect_to_equivalent_cluster(spec, name, status, patch, body) -> bool:
-    """If pinned to a cluster Hearth has marked unreachable, drop the pin and
-    let Kueue pick any flavor offering the same GPU type. Returns True if a
-    redirect was performed this reconcile.
-
-    Only applies to jobs that specify both `cluster` and `hardware` — a
-    cluster-lock-only job (no GPU type) has no "equivalent" to redirect to,
-    since the user explicitly wanted that one cluster.
-    """
-    cluster = spec.get("cluster")
-    hardware = spec.get("hardware") or {}
-    gpu_type = hardware.get("gpuType")
-
-    if not cluster or not gpu_type:
-        return False
-    if status.get("redirectedFrom") == cluster:
-        return False
-    if ctx.kueue.is_flavor_healthy(cluster):
-        return False
-
-    logger.warning(
-        "Job %s: pinned cluster %s is unreachable, redirecting to an equivalent cluster",
-        name,
-        cluster,
-    )
-    ctx.kueue.delete_workload(name)
-    ctx.kueue.create_workload(
-        name=name,
-        gpu_type=gpu_type,
-        gpu_count=hardware.get("gpuCount", 0),
-        cluster=None,
-        exclusive=spec["exclusive"],
-        priority=spec.get("priority"),
-        owner_ref=owner_ref(body),
-    )
-
-    patch.status["redirectedFrom"] = cluster
-    patch.status["redirectCount"] = status.get("redirectCount", 0) + 1
-    patch.status["message"] = (
-        f"Cluster {cluster} is unreachable; redirected to an equivalent cluster"
-    )
-    set_condition(
-        patch,
-        list(status.get("conditions") or []),
-        COND_WORKLOAD_ADMITTED,
-        "False",
-        "Redirected",
-        f"Original cluster {cluster} unreachable; retrying on an equivalent cluster",
-    )
-    logger.info("Job %s: redirected away from unreachable cluster %s", name, cluster)
-    return True
-
-
 def reconcile_pending(spec, name, status, patch, body):
     wl = ctx.kueue.get_workload_or_none(name)
     if wl is None:
@@ -504,23 +473,42 @@ def reconcile_pending(spec, name, status, patch, body):
         return
 
     conditions = list(status.get("conditions") or [])
+    cluster = spec.get("cluster")
+    fallback_clusters = [] if is_lock_only(spec) else spec.get("fallbackClusters") or []
 
     if not KueueClient.is_admitted(wl):
-        if _redirect_to_equivalent_cluster(spec, name, status, patch, body):
-            return
-
         wl_reason, wl_message = KueueClient.get_pending_message(wl)
-        cluster = spec.get("cluster")
-        already_redirected = status.get("redirectedFrom") == cluster
-        locker = None
-        if cluster and not already_redirected and CLUSTER_SLOT_RESOURCE in wl_message:
-            locker = _find_exclusive_locker(cluster, name)
-        new_msg, log_msg = _pending_status(
-            wl_message,
-            None if already_redirected else cluster,
-            spec["exclusive"],
-            locker,
-        )
+        unreachable = False
+        slot_contention = CLUSTER_SLOT_RESOURCE in wl_message
+        if cluster and not KueueClient.has_quota_reservation(wl):
+            if fallback_clusters or slot_contention:
+                unreachable = ctx.registry.is_unreachable(cluster)
+            # Keep the pin unless the submitter listed fallbacks and Hearth
+            # reports the primary unreachable.
+            targets = (
+                fallback_clusters if unreachable and fallback_clusters else [cluster]
+            )
+            if not ctx.kueue.update_workload_targets(wl, targets):
+                return
+
+        if unreachable:
+            wl_reason = "ClusterUnreachable"
+            new_msg = f"Waiting for cluster {cluster} to recover"
+            if fallback_clusters:
+                new_msg = (
+                    f"Cluster {cluster} is unreachable; waiting for admission on "
+                    f"fallback clusters: {', '.join(fallback_clusters)}"
+                )
+            log_msg = new_msg
+        else:
+            locker = (
+                _find_exclusive_locker(cluster, name)
+                if cluster and slot_contention
+                else None
+            )
+            new_msg, log_msg = _pending_status(
+                wl_message, cluster, spec["exclusive"], locker
+            )
         if status.get("message") != new_msg:
             patch.status["message"] = new_msg
             set_condition(
@@ -551,6 +539,28 @@ def reconcile_pending(spec, name, status, patch, body):
         ctx.kueue.delete_workload(name)
         logger.error("Job %s: admitted without assigned flavor", name)
         return
+
+    if (
+        cluster
+        and assigned_cluster != cluster
+        and assigned_cluster not in fallback_clusters
+    ):
+        message = f"Workload admitted on unauthorized cluster {assigned_cluster}"
+        set_terminal_phase(patch, Phase.FAILED, message)
+        set_condition(
+            patch,
+            conditions,
+            COND_WORKLOAD_ADMITTED,
+            "False",
+            "UnexpectedFlavor",
+            message,
+        )
+        ctx.kueue.delete_workload(name)
+        logger.error("Job %s: %s", name, message)
+        return
+
+    if spec["exclusive"] and assigned_cluster != cluster:
+        patch.meta.setdefault("labels", {})[LABEL_EXCLUSIVE_CLUSTER] = assigned_cluster
 
     patch.status["phase"] = Phase.ADMITTED
     patch.status["cluster"] = assigned_cluster

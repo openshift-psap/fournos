@@ -77,6 +77,16 @@ spec:
                   default: "fournos-full"
                 cluster:
                   type: string
+                fallbackClusters:
+                  type: array
+                  x-kubernetes-list-type: set
+                  description: >-
+                    Allowed alternative clusters for this execution job when Hearth marks
+                    spec.cluster unreachable. Applies only before Kueue reserves quota.
+                    An empty or omitted list keeps spec.cluster binding.
+                  items:
+                    type: string
+                    minLength: 1
                 hardware:
                   type: object
                   required:

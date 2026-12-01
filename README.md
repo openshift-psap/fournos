@@ -79,6 +79,7 @@ oc delete FournosJob -n $FOURNOS_WORKLOAD_NAMESPACE <name>      # cleanup
 | `spec.executionEngine` | yes | Execution engine configuration. The single top-level key is the engine name (e.g. `forge`); its value is opaque engine-specific config passed through as-is. |
 | `spec.env` | no | Environment variables available to the execution engine (read from the FournosJob spec via K8s API) |
 | `spec.cluster` | \* | Pin to a specific cluster (Kueue ResourceFlavor). Since `exclusive` defaults to `true`, this also locks the cluster — set `exclusive: false` for shared access. |
+| `spec.fallbackClusters` | no | Opt in to named alternatives for a pinned execution job when Hearth marks its primary cluster unreachable. Kueue applies the same hardware and exclusivity requirements to each fallback. |
 | `spec.hardware.gpuType` | \* | Short GPU model name — e.g. `a100`, `h200`. The operator prepends the `FOURNOS_GPU_RESOURCE_PREFIX` (default `fournos/gpu-`) automatically, so do **not** include the full resource path. |
 | `spec.hardware.gpuCount` | with gpuType | Number of GPUs (minimum 1) |
 | `spec.owner` | no | Team or individual that owns this job |
@@ -108,6 +109,13 @@ on the FournosJob. Since `exclusive` defaults to `true`, any job with
 `spec.cluster` locks the cluster exclusively — including jobs that also specify
 `spec.hardware`. Set `exclusive: false` for shared access. Jobs without
 `spec.cluster` must set `exclusive: false`.
+
+For example, `cluster: cluster-a` with `fallbackClusters: [cluster-b, cluster-c]`
+targets `cluster-a` while it is reachable, including when it is busy. Only
+an outage reported by Hearth allows Kueue to choose one of the listed alternatives.
+Pending Workloads return to the primary target after recovery. Once Kueue
+reserves quota, the existing assignment stays in force. Lock-only jobs require
+an exact target. `status.cluster` records the cluster assigned at admission.
 
 ### Status
 
@@ -443,6 +451,7 @@ All settings are read from environment variables with the `FOURNOS_` prefix:
 |---|---|---|
 | `FOURNOS_WORKLOAD_NAMESPACE` | **required** | Namespace for FournosJobs and execution resources |
 | `FOURNOS_SECRETS_NAMESPACE` | `psap-secrets` | Namespace where kubeconfig and vault-synced secrets are stored |
+| `FOURNOS_HEARTH_NAMESPACE` | `hearth` | Namespace for Hearth's `FournosCluster` objects. The controller needs `get` access to `fournosclusters` in this namespace for failover. |
 | `FOURNOS_TEKTON_DASHBOARD_URL` | | Tekton Dashboard base URL |
 | `FOURNOS_KUBECONFIG_SECRET_PATTERN` | `kubeconfig-{cluster}` | Pattern for resolving cluster names to Secret names |
 | `FOURNOS_VAULT_SECRET_PATTERN` | `vault-{entry}` | Pattern for naming vault-synced Secrets |

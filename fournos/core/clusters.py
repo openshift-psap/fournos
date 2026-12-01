@@ -21,8 +21,30 @@ class ResolvedSecret:
 
 
 class ClusterRegistry:
-    def __init__(self, k8s_client: client.CoreV1Api) -> None:
+    def __init__(
+        self, k8s_client: client.CoreV1Api, custom_objects: client.CustomObjectsApi
+    ) -> None:
         self._k8s = k8s_client
+        self._custom_objects = custom_objects
+
+    def is_unreachable(self, cluster: str) -> bool:
+        """Check whether Hearth has marked the target cluster unreachable."""
+        try:
+            resource = self._custom_objects.get_namespaced_custom_object(
+                group="fournos.dev",
+                version="v1",
+                namespace=settings.hearth_namespace,
+                plural="fournosclusters",
+                name=cluster,
+            )
+        except client.exceptions.ApiException as exc:
+            if exc.status == 404:
+                return False
+            if exc.status == 403:
+                logger.warning("FournosCluster %s status is inaccessible", cluster)
+                return False
+            raise
+        return resource.get("status", {}).get("kubeconfigStatus") == "Unreachable"
 
     def resolve_kubeconfig_secret(self, cluster_name: str) -> str:
         """Return the Secret name that holds the kubeconfig for *cluster_name*."""

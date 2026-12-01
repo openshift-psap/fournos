@@ -1,12 +1,13 @@
 from __future__ import annotations
 
 import logging
+from copy import deepcopy
 
 from kubernetes import client
 
 from fournos.core.constants import (
     CLUSTER_SLOT_RESOURCE,
-    LABEL_FLAVOR_HEALTHY,
+    LABEL_CLUSTER,
     LABEL_JOB_NAME,
     LABEL_MANAGED_BY,
     MAX_CLUSTER_SLOTS,
@@ -85,7 +86,7 @@ class KueueClient:
         }
 
         if cluster:
-            pod_spec["nodeSelector"] = {"fournos.dev/cluster": cluster}
+            pod_spec["nodeSelector"] = {LABEL_CLUSTER: cluster}
 
         metadata: dict = {
             "name": name,
@@ -169,26 +170,54 @@ class KueueClient:
         )
         return {item["metadata"]["name"] for item in result.get("items", [])}
 
-    def is_flavor_healthy(self, flavor_name: str) -> bool:
-        """Return whether Hearth considers this cluster's flavor reachable.
+    def update_workload_targets(self, workload: dict, clusters: list[str]) -> bool:
+        """Set the cluster selector on an unreserved virtual Workload."""
+        pod_sets = deepcopy(workload["spec"]["podSets"])
+        pod_spec = pod_sets[0]["template"]["spec"]
+        pod_spec.pop("nodeSelector", None)
+        pod_spec.pop("affinity", None)
+        if len(clusters) == 1:
+            pod_spec["nodeSelector"] = {LABEL_CLUSTER: clusters[0]}
+        else:
+            pod_spec["affinity"] = {
+                "nodeAffinity": {
+                    "requiredDuringSchedulingIgnoredDuringExecution": {
+                        "nodeSelectorTerms": [
+                            {
+                                "matchExpressions": [
+                                    {
+                                        "key": LABEL_CLUSTER,
+                                        "operator": "In",
+                                        "values": clusters,
+                                    }
+                                ]
+                            }
+                        ]
+                    }
+                }
+            }
+        if pod_sets == workload["spec"]["podSets"]:
+            return True
 
-        Defaults to healthy when the flavor is missing or unlabeled, so
-        flavors that predate this label (or clusters managed outside Hearth)
-        are never mistakenly treated as dead.
-        """
+        metadata = workload["metadata"]
         try:
-            flavor = self._k8s.get_cluster_custom_object(
+            self._k8s.patch_namespaced_custom_object(
                 group=KUEUE_GROUP,
                 version=KUEUE_VERSION,
-                plural=KUEUE_RESOURCE_FLAVOR_PLURAL,
-                name=flavor_name,
+                namespace=settings.workload_namespace,
+                plural=KUEUE_WORKLOAD_PLURAL,
+                name=metadata["name"],
+                body={
+                    # An admission or any other concurrent write invalidates this read.
+                    "metadata": {"resourceVersion": metadata["resourceVersion"]},
+                    "spec": {"podSets": pod_sets},
+                },
             )
         except client.exceptions.ApiException as exc:
-            if exc.status == 404:
-                return True
+            if exc.status in (404, 409):
+                return False
             raise
-        labels = flavor.get("metadata", {}).get("labels") or {}
-        return labels.get(LABEL_FLAVOR_HEALTHY, "true") != "false"
+        return True
 
     def list_gpu_types(self) -> set[str]:
         """Return the set of GPU type short names that have quota in any ClusterQueue."""
@@ -215,6 +244,15 @@ class KueueClient:
         )
 
     @staticmethod
+    def has_quota_reservation(workload: dict) -> bool:
+        """Check for reserved quota, including while admission checks are pending."""
+        status = workload.get("status", {})
+        return bool(status.get("admission")) or any(
+            c.get("type") == "QuotaReserved" and c.get("status") == "True"
+            for c in status.get("conditions", [])
+        )
+
+    @staticmethod
     def get_pending_message(workload: dict) -> tuple[str, str]:
         """Return (reason, message) from the most relevant Workload condition."""
         conditions = workload.get("status", {}).get("conditions", [])
@@ -231,9 +269,7 @@ class KueueClient:
         if not pod_set_assignments:
             return None
         flavors = pod_set_assignments[0].get("flavors", {})
-        if flavors:
-            return next(iter(flavors.values()))
-        return None
+        return flavors.get(CLUSTER_SLOT_RESOURCE) or next(iter(flavors.values()), None)
 
     def delete_workload(self, name: str) -> None:
         """Delete the virtual Workload to release Kueue quota."""
