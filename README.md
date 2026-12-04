@@ -78,8 +78,8 @@ oc delete FournosJob -n $FOURNOS_WORKLOAD_NAMESPACE <name>      # cleanup
 |---|---|---|
 | `spec.executionEngine` | yes | Execution engine configuration. The single top-level key is the engine name (e.g. `forge`); its value is opaque engine-specific config passed through as-is. |
 | `spec.env` | no | Environment variables available to the execution engine (read from the FournosJob spec via K8s API) |
-| `spec.cluster` | \* | Pin to a specific cluster (Kueue ResourceFlavor). Since `exclusive` defaults to `true`, this also locks the cluster — set `exclusive: false` for shared access. |
-| `spec.fallbackClusters` | no | Opt in to named alternatives for a pinned execution job when Hearth marks its primary cluster unreachable. Kueue applies the same hardware and exclusivity requirements to each fallback. |
+| `spec.cluster` | \* | Pin to one cluster (Kueue ResourceFlavor). With `spec.clusterPool`, this is the primary target and the pool supplies fallback targets. |
+| `spec.clusterPool` | \* | Select a preconfigured pool of clusters. Kueue fits the complete resource request on one eligible member. With `spec.cluster`, the pool can be used before quota reservation when the primary's configured slot quota is zero. |
 | `spec.hardware.gpuType` | \* | Short GPU model name — e.g. `a100`, `h200`. The operator prepends the `FOURNOS_GPU_RESOURCE_PREFIX` (default `fournos/gpu-`) automatically, so do **not** include the full resource path. |
 | `spec.hardware.gpuCount` | with gpuType | Number of GPUs (minimum 1) |
 | `spec.owner` | no | Team or individual that owns this job |
@@ -87,8 +87,8 @@ oc delete FournosJob -n $FOURNOS_WORKLOAD_NAMESPACE <name>      # cleanup
 | `spec.pipeline` | no | Tekton Pipeline name (default: `fournos-full`). The Pipeline must carry a `fournos.dev/resolve-image` annotation with the full image reference for the resolve Job. |
 | `spec.priority` | no | Kueue WorkloadPriorityClass name |
 | `spec.secretRefs` | no | Vault-synced K8s Secret names (prefixed with `vault-`) to mount into the pipeline. Populated by the execution engine during the Resolving phase. The operator validates each name in `FOURNOS_SECRETS_NAMESPACE`, copies the secrets into the operator namespace, and mounts them as a projected volume at `/var/run/secrets/fournos/<entry-name>/`. |
-| `spec.exclusive` | no (default `true`) | If `true`, locks the target cluster so no other FournosJob can run there. Requires `spec.cluster`. Hardware is optional — when omitted the Workload only requests cluster-slot resources for locking. |
-| `spec.clusterless` | no (default `false`) | If `true`, runs without cluster access — no kubeconfig is passed to the execution environment. Cannot be combined with `cluster` or `exclusive: true`. Hardware specifications are optional — if omitted, the job runs on hub cluster resources without Kueue hardware scheduling. |
+| `spec.exclusive` | no (default `true`) | If `true`, locks the selected cluster so no other FournosJob can run there. Requires `spec.cluster` or `spec.clusterPool`. Without a GPU request, the job reserves only cluster slots. |
+| `spec.clusterless` | no (default `false`) | If `true`, runs without cluster access — no kubeconfig is passed to the execution environment. Cannot be combined with `cluster`, `clusterPool`, or `exclusive: true`. Hardware specifications are optional — if omitted, the job runs on hub cluster resources without Kueue hardware scheduling. |
 | `spec.lockOnly` | no (default `false`, or `true` if `lockUntil` is set) | Sentinel lock job: holds cluster-slot quota without running a pipeline. Implies `exclusive: true` and requires `cluster`. The job stays `Admitted` until deleted, shut down, or (with `lockUntil`) until it auto-expires. If omitted, a bare `lockUntil` is enough to imply `lockOnly: true` — set `lockOnly: false` explicitly to reject a stray `lockUntil` instead. |
 | `spec.lockUntil` | no | ISO 8601 UTC timestamp (e.g. `2026-08-23T22:00:00Z`) at which the lock is released automatically. Implies `lockOnly: true` if `lockOnly` is omitted. Omit `lockUntil` to hold the lock indefinitely. |
 | `spec.scheduledStartTime` | no | ISO 8601 UTC timestamp (e.g. `2026-08-18T15:00:00Z`). When set, the job stays in `Scheduled` phase until this time, then proceeds to `Resolving`. Mutually exclusive with `schedule`. |
@@ -97,25 +97,17 @@ oc delete FournosJob -n $FOURNOS_WORKLOAD_NAMESPACE <name>      # cleanup
 
 \* `spec.hardware` is optional for all jobs except those requiring explicit GPU 
 scheduling. Hardware specifications are handled as follows:
-- **Exclusive cluster jobs** (`exclusive: true` + `cluster`): Hardware may be 
-  omitted since the Workload only needs cluster-slot resources for locking.
+- **Exclusive target jobs** (`exclusive: true` with `cluster` or `clusterPool`): When
+  hardware is omitted, reserve only the slots on the selected cluster.
 - **Non-exclusive jobs** (`exclusive: false`): Hardware is optional — when 
   omitted, the Workload only requests cluster-slot resources for shared access.
 - **Clusterless jobs** (`clusterless: true`): Hardware is optional since jobs 
   run on hub cluster resources without Kueue scheduling.
 Every job passes through the Resolving phase where the execution engine
 populates `spec.hardware` (if not already set) and `spec.secretRefs` directly
-on the FournosJob. Since `exclusive` defaults to `true`, any job with
-`spec.cluster` locks the cluster exclusively — including jobs that also specify
-`spec.hardware`. Set `exclusive: false` for shared access. Jobs without
-`spec.cluster` must set `exclusive: false`.
-
-For example, `cluster: cluster-a` with `fallbackClusters: [cluster-b, cluster-c]`
-targets `cluster-a` while it is reachable, including when it is busy. Only
-an outage reported by Hearth allows Kueue to choose one of the listed alternatives.
-Pending Workloads return to the primary target after recovery. Once Kueue
-reserves quota, the existing assignment stays in force. Lock-only jobs require
-an exact target. `status.cluster` records the cluster assigned at admission.
+on the FournosJob. An exclusive job locks the cluster assigned by Kueue, including
+pool and fallback assignments. Set `exclusive: false` for shared access. Jobs
+without either target must set `exclusive: false`.
 
 ### Status
 
@@ -167,7 +159,7 @@ Resolving → Admitted → Running → Succeeded/Failed
 - 🎯 **Hub-focused**: Perfect for CI/validation workflows
 
 **Restrictions:**
-- Cannot combine with `cluster` specification
+- Cannot combine with `cluster` or `clusterPool`
 - Must use `exclusive: false`
 - Cannot use `lockOnly: true`
 - No target cluster kubeconfig available to execution environment
@@ -337,13 +329,13 @@ The secret name must match the `FOURNOS_KUBECONFIG_SECRET_PATTERN` (default
 `kubeconfig-{cluster}`). Secrets are stored in the dedicated namespace
 (`FOURNOS_SECRETS_NAMESPACE`, default `psap-secrets`).
 
-2. **Add a ResourceFlavor and quota** in `config/kueue-config.yaml`. Add a
+2. **Add a ResourceFlavor and quota** in `config/kueue-cluster-config.yaml`. Add a
    new `ResourceFlavor` with a matching `fournos.dev/cluster` nodeLabel, and
    list it under the `fournos-queue` ClusterQueue with the appropriate GPU/CPU
    quotas. Then apply:
 
 ```bash
-oc apply -f config/kueue-config.yaml
+oc apply -f config/kueue-cluster-config.yaml
 ```
 
 3. **Verify connectivity** by submitting a lightweight validate-only
@@ -367,6 +359,52 @@ reaches `Succeeded`, the kubeconfig secret and Kueue quota are correctly
 configured. If resolution reports a missing `vault-*` Secret, synchronize the
 corresponding Forge Vault entry into `psap-secrets` and retry. If it fails for
 another reason, check the operator logs and the PipelineRun status for details.
+
+### Configure a cluster pool
+
+Set the `fournos.dev/cluster-pool` metadata label on each member ResourceFlavor.
+Each flavor belongs to one named pool and retains its `fournos.dev/cluster`
+node label. Staging example on the management cluster:
+
+```bash
+oc label resourceflavor hera zeus fournos.dev/cluster-pool=rhaiis-cpt-pool --overwrite
+```
+
+Make sure both flavors are in the ClusterQueue referenced by the test
+namespace's LocalQueue. Keep GPU resources and `fournos/cluster-slot` in the
+same resource group, with separate quotas for each cluster. Pool discovery
+checks configured quotas. Kueue checks available quota when admitting each
+Workload. Pool-only jobs use the eligible member names recorded at submission.
+
+For an 8-GPU test, set:
+
+```yaml
+spec:
+  clusterPool: rhaiis-cpt-pool
+  exclusive: false
+  hardware:
+    gpuType: h200
+    gpuCount: 8
+```
+
+For the staging test, use jobs of equal priority to reserve 4 GPUs on each
+cluster. The 8-GPU job stays pending until Hera or Zeus can supply all 8 GPUs.
+Check that `status.cluster` and the GPU and slot flavor assignments all name
+that same cluster.
+
+For an exclusive run without GPUs, omit `hardware` and use `exclusive: true`
+with the pool. Use a project whose resolver does not add GPU requirements.
+Kueue reserves the slots on the selected member.
+
+To opt into fallback from a primary cluster, set both `cluster: hera` and
+`clusterPool: rhaiis-cpt-pool`. The job waits on Hera while its configured slot
+quota is positive, even when every slot is in use. Setting Hera's configured
+`fournos/cluster-slot` quota explicitly to zero for maintenance or quarantine
+allows Kueue to consider other eligible pool members before quota is reserved.
+If none are eligible, the job stays pending and Fournos checks again on the next
+reconcile. Restoring the primary's quota returns an unreserved Workload to Hera.
+Once Kueue reserves quota, the current placement is binding. Lock-only jobs
+use a single cluster.
 
 ### Deploying the execution engine workflow configuration
 
@@ -451,7 +489,6 @@ All settings are read from environment variables with the `FOURNOS_` prefix:
 |---|---|---|
 | `FOURNOS_WORKLOAD_NAMESPACE` | **required** | Namespace for FournosJobs and execution resources |
 | `FOURNOS_SECRETS_NAMESPACE` | `psap-secrets` | Namespace where kubeconfig and vault-synced secrets are stored |
-| `FOURNOS_HEARTH_NAMESPACE` | `hearth` | Namespace for Hearth's `FournosCluster` objects. The controller needs `get` access to `fournosclusters` in this namespace for failover. |
 | `FOURNOS_TEKTON_DASHBOARD_URL` | | Tekton Dashboard base URL |
 | `FOURNOS_KUBECONFIG_SECRET_PATTERN` | `kubeconfig-{cluster}` | Pattern for resolving cluster names to Secret names |
 | `FOURNOS_VAULT_SECRET_PATTERN` | `vault-{entry}` | Pattern for naming vault-synced Secrets |

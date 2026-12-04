@@ -4,7 +4,6 @@ LABEL_MANAGED_BY = "app.kubernetes.io/managed-by"
 LABEL_JOB_NAME = "fournos.dev/job-name"
 LABEL_EXCLUSIVE_CLUSTER = "fournos.dev/exclusive-cluster"
 LABEL_VAULT_ENTRY = "fournos.dev/vault-entry"
-LABEL_CLUSTER = "fournos.dev/cluster"
 LABEL_RECURRING_PARENT = "fournos.dev/recurring-parent"
 ANNOTATION_TRIGGER_NOW = "fournos.dev/trigger-now"
 

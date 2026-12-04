@@ -12,9 +12,6 @@ class Settings(BaseSettings):
         default="psap-secrets",
         description="Namespace where kubeconfig and vault-synced secrets are stored",
     )
-    hearth_namespace: str = Field(
-        default="hearth", description="Namespace where Hearth manages FournosClusters"
-    )
     tekton_dashboard_url: str = ""
     kubeconfig_secret_pattern: str = "kubeconfig-{cluster}"
     vault_secret_pattern: str = "vault-{entry}"

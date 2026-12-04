@@ -12,6 +12,7 @@ import logging
 from kubernetes import client
 
 from fournos.core.constants import Phase
+from fournos.core.kueue import ClusterPoolError
 from fournos.core.resolve import ResolveClient
 from fournos.core.tekton import ANNOTATION_RESOLVE_IMAGE
 from fournos.state import ctx
@@ -159,8 +160,7 @@ def _resolve_hardware(
     validated against Kueue unless this is an exclusive cluster-lock
     job with no hardware requirements.
 
-    Exclusive jobs pinned to a cluster may omit hardware — the Workload
-    only needs cluster-slot resources for locking.
+    Jobs without GPU hardware need only cluster-slot resources when queued.
 
     Returns:
         (gpu_type, gpu_count): On success.  ``gpu_type`` is ``None``
@@ -175,6 +175,8 @@ def _resolve_hardware(
     exclusive_lock = spec["exclusive"] and spec.get("cluster")
 
     if not gpu_type or not gpu_count:
+        if spec.get("clusterPool"):
+            return None, 0
         if not exclusive_lock:
             # Hardware is optional for non-exclusive jobs (including clusterless)
             logger.info(
@@ -266,10 +268,14 @@ def _create_workload_and_transition(
             gpu_type=gpu_type,
             gpu_count=gpu_count,
             cluster=spec.get("cluster"),
+            cluster_pool=spec.get("clusterPool"),
             exclusive=spec["exclusive"],
             priority=spec.get("priority"),
             owner_ref=owner_ref(body),
         )
+    except ClusterPoolError as exc:
+        _resolve_failed(patch, conditions, name, str(exc), reason="InvalidClusterPool")
+        return
     except (ValueError, TypeError) as exc:
         message = str(exc)
         set_terminal_phase(patch, Phase.FAILED, message)
