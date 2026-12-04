@@ -31,7 +31,7 @@ Where:
 * $\mathcal{E}$: Inference serving engine runtime and release tag (e.g., `vLLM v0.22.0`, `SGLang v0.4.1`, `TensorRT-LLM v0.12.0`).
 * $\pi = \langle \pi_{\text{TP}}, \pi_{\text{PP}} \rangle$: Parallelism degrees, where $\pi_{\text{TP}}$ is the tensor parallel degree and $\pi_{\text{PP}}$ is the pipeline parallel degree.
 * $\mathcal{W} = \langle s^{\text{in}}, s^{\text{out}}, \lambda, \mathcal{D} \rangle$: Workload traffic specification denoting prompt token length $s^{\text{in}}$, generation token length $s^{\text{out}}$, client arrival request rate $\lambda$, and traffic distribution $\mathcal{D}$ (constant, Poisson, or bursty).
-* $\mathcal{P}$: Placement constraint, either a named cluster $c \in \mathcal{C}$ or a fungible GPU pool identifier $P_p$.
+* $\mathcal{P}$: Placement constraint, either a named cluster $c \in \mathcal{C}$ or a cluster pool identifier $P_p$.
 * $x \in \{\text{shared}, \text{exclusive}\}$: Hardware isolation contract mode.
 
 ### 2.2 Pre-Admission Demand Derivation
@@ -75,13 +75,19 @@ $$s_j + \sum_{k \in A_c(t)} s_k \le S_c(t) \le 100$$
 * **Shared Admission ($x = \text{shared}$)**: Requires $s_j = 1$. Up to 100 shared fractional workloads may co-exist, provided their cumulative GPU requests do not exceed $Q_{c,g}(t)$.
 * **Mutual Blocking**: An exclusive job cannot be admitted if even one shared job is active ($s = 1 \implies$ available slots $\le 99 < 100$).
 
-### 2.5 Fungible GPU Pool Targets and Failover Redirection
+### 2.5 Cluster Pool Targets and Failover Redirection
 
-A GPU pool $P_p(g)$ for accelerator type $g$ defines a set of fungible clusters configured with identical hardware capabilities:
+A cluster pool $P_p$ consists of clusters whose Kueue ResourceFlavors carry
+the `fournos.dev/cluster-pool: <pool>` metadata label. Members may advertise
+different accelerator resources. For a job submitted with `spec.clusterPool`,
+Fournos constrains the Workload to members in the active ClusterQueue that
+expose the requested resource types. A job without a GPU request needs only
+cluster slots.
 
-$$P_p(g) = \{ c \in \mathcal{C} \mid \text{nodeLabels}(c)[\texttt{fournos.dev/gpu-pool-}g] = p \land H_c(t) = 1 \}$$
-
-Kueue admits a pool workload atomically to exactly one member $c^* \in P_p(g)$ with sufficient capacity; quota is never split across clusters.
+Kueue admits a pool workload atomically to one eligible member $c^* \in P_p$
+with enough available quota. GPU and slot resources are in the same resource
+group, so quota is never split across clusters. For exclusive jobs, only
+$c^*$ is locked.
 
 When an outage occurs on cluster $c$ ($H_c(t) = 0$):
 * Pending pool-scoped jobs are admitted to surviving healthy pool members automatically by Kueue without controller intervention.

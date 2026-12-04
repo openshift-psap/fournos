@@ -1,8 +1,10 @@
 from __future__ import annotations
 
 import logging
+from decimal import InvalidOperation
 
 from kubernetes import client
+from kubernetes.utils.quantity import parse_quantity
 
 from fournos.core.constants import (
     CLUSTER_SLOT_RESOURCE,
@@ -18,8 +20,15 @@ KUEUE_GROUP = "kueue.x-k8s.io"
 KUEUE_VERSION = "v1beta2"
 KUEUE_WORKLOAD_PLURAL = "workloads"
 KUEUE_WORKLOAD_PRIORITY_CLASS_PLURAL = "workloadpriorityclasses"
+KUEUE_LOCAL_QUEUE_PLURAL = "localqueues"
 KUEUE_RESOURCE_FLAVOR_PLURAL = "resourceflavors"
 KUEUE_CLUSTER_QUEUE_PLURAL = "clusterqueues"
+CLUSTER_LABEL = "fournos.dev/cluster"
+CLUSTER_POOL_LABEL = "fournos.dev/cluster-pool"
+
+
+class ClusterPoolError(ValueError):
+    """A pool target cannot be resolved in the configured queue."""
 
 
 class KueueClient:
@@ -60,10 +69,14 @@ class KueueClient:
         gpu_type: str | None = None,
         gpu_count: int = 0,
         cluster: str | None = None,
+        cluster_pool: str | None = None,
         exclusive: bool = True,
         priority: str | None = None,
         owner_ref: dict | None = None,
     ) -> dict:
+        if cluster and cluster_pool:
+            raise ClusterPoolError("cluster and clusterPool are mutually exclusive")
+
         resource_requests: dict[str, str] = {}
         if gpu_type and gpu_count:
             gpu_resource = self._gpu_resource_name(gpu_type)
@@ -84,7 +97,34 @@ class KueueClient:
         }
 
         if cluster:
-            pod_spec["nodeSelector"] = {"fournos.dev/cluster": cluster}
+            pod_spec["nodeSelector"] = {CLUSTER_LABEL: cluster}
+        elif cluster_pool:
+            members = self.list_cluster_pool_members(cluster_pool, gpu_type)
+            if not members:
+                resources = (
+                    f"{gpu_type!r} GPU and cluster-slot" if gpu_type else "cluster-slot"
+                )
+                raise ClusterPoolError(
+                    f"Cluster pool {cluster_pool!r} has no members with {resources} quota "
+                    f"in LocalQueue {settings.kueue_local_queue_name!r}"
+                )
+            pod_spec["affinity"] = {
+                "nodeAffinity": {
+                    "requiredDuringSchedulingIgnoredDuringExecution": {
+                        "nodeSelectorTerms": [
+                            {
+                                "matchExpressions": [
+                                    {
+                                        "key": CLUSTER_LABEL,
+                                        "operator": "In",
+                                        "values": members,
+                                    }
+                                ]
+                            }
+                        ]
+                    }
+                }
+            }
 
         metadata: dict = {
             "name": name,
@@ -149,6 +189,22 @@ class KueueClient:
                 return None
             raise
 
+    def get_owned_workload_or_none(self, name: str, owner_uid: str) -> dict | None:
+        workload = self.get_workload_or_none(name)
+        if workload is None:
+            return None
+        metadata = workload["metadata"]
+        if metadata.get("deletionTimestamp"):
+            return None
+        if any(
+            ref.get("controller") and ref.get("uid") == owner_uid
+            for ref in metadata.get("ownerReferences", [])
+        ):
+            return workload
+        raise ClusterPoolError(
+            f"Workload {name!r} already exists with a different owner"
+        )
+
     def list_workloads(self) -> list[dict]:
         result = self._k8s.list_namespaced_custom_object(
             group=KUEUE_GROUP,
@@ -184,6 +240,79 @@ class KueueClient:
                         gpu_types.add(resource[len(prefix) :])
         return gpu_types
 
+    def list_cluster_pool_members(
+        self, pool: str, gpu_type: str | None = None
+    ) -> list[str]:
+        """Find members in the active ClusterQueue with the requested resource types.
+
+        The GPU and slot requests must belong to the same resource group so
+        Kueue assigns them to one flavor. Kueue checks free quota at admission.
+        """
+        try:
+            local_queue = self._k8s.get_namespaced_custom_object(
+                group=KUEUE_GROUP,
+                version=KUEUE_VERSION,
+                namespace=settings.workload_namespace,
+                plural=KUEUE_LOCAL_QUEUE_PLURAL,
+                name=settings.kueue_local_queue_name,
+            )
+            queue_name = local_queue.get("spec", {}).get("clusterQueue")
+            if not queue_name:
+                raise ClusterPoolError(
+                    f"LocalQueue {settings.kueue_local_queue_name!r} has no ClusterQueue"
+                )
+            queue = self._k8s.get_cluster_custom_object(
+                group=KUEUE_GROUP,
+                version=KUEUE_VERSION,
+                plural=KUEUE_CLUSTER_QUEUE_PLURAL,
+                name=queue_name,
+            )
+            resource_flavors = self._k8s.list_cluster_custom_object(
+                group=KUEUE_GROUP,
+                version=KUEUE_VERSION,
+                plural=KUEUE_RESOURCE_FLAVOR_PLURAL,
+                label_selector=f"{CLUSTER_POOL_LABEL}={pool}",
+            )
+        except client.exceptions.ApiException as exc:
+            raise ClusterPoolError(
+                f"Cannot read cluster pool {pool!r}: {exc.reason}"
+            ) from exc
+
+        required = {CLUSTER_SLOT_RESOURCE}
+        if gpu_type:
+            required.add(self._gpu_resource_name(gpu_type))
+        eligible_flavors = set()
+        for group in queue.get("spec", {}).get("resourceGroups", []):
+            if not required.issubset(group.get("coveredResources", [])):
+                continue
+            for flavor in group.get("flavors", []):
+                positive_resources = {
+                    resource["name"]
+                    for resource in flavor.get("resources", [])
+                    if self._positive_quota(resource.get("nominalQuota"))
+                }
+                if required.issubset(positive_resources):
+                    eligible_flavors.add(flavor["name"])
+
+        members = []
+        for flavor in resource_flavors.get("items", []):
+            name = flavor["metadata"]["name"]
+            if name not in eligible_flavors:
+                continue
+            if flavor.get("spec", {}).get("nodeLabels", {}).get(CLUSTER_LABEL) != name:
+                raise ClusterPoolError(
+                    f"Pool member {name!r} must set its {CLUSTER_LABEL!r} node label to its name"
+                )
+            members.append(name)
+        return sorted(members)
+
+    @staticmethod
+    def _positive_quota(value: object) -> bool:
+        try:
+            return parse_quantity(str(value)) > 0
+        except (InvalidOperation, TypeError, ValueError):
+            return False
+
     @staticmethod
     def is_admitted(workload: dict) -> bool:
         conditions = workload.get("status", {}).get("conditions", [])
@@ -202,15 +331,33 @@ class KueueClient:
         return "", ""
 
     @staticmethod
-    def get_assigned_flavor(workload: dict) -> str | None:
-        """Extract the assigned ResourceFlavor (= cluster name) from an admitted Workload."""
+    def get_assigned_flavor(workload: dict, *, pooled: bool = False) -> str | None:
+        """Read the admitted flavor, checking pooled assignments against their selector."""
         admission = workload.get("status", {}).get("admission", {})
-        pod_set_assignments = admission.get("podSetAssignments", [])
-        if not pod_set_assignments:
+        assignments = admission.get("podSetAssignments", [])
+        if not assignments:
             return None
-        flavors = pod_set_assignments[0].get("flavors", {})
-        if flavors:
-            return next(iter(flavors.values()))
+        flavors = assignments[0].get("flavors", {})
+        if not pooled:
+            return next(iter(flavors.values()), None)
+        cluster = flavors.get(CLUSTER_SLOT_RESOURCE)
+        if len(assignments) != 1 or not cluster or len(set(flavors.values())) != 1:
+            return None
+
+        # The Workload stores the membership used at submission. Check it
+        # before starting a pipeline even if Kueue admitted a flavor without
+        # the common cluster label and thus ignored the affinity.
+        try:
+            pod = workload["spec"]["podSets"][0]["template"]["spec"]
+            affinity = pod["affinity"]["nodeAffinity"]
+            terms = affinity["requiredDuringSchedulingIgnoredDuringExecution"][
+                "nodeSelectorTerms"
+            ]
+            expression = terms[0]["matchExpressions"][0]
+            if expression["key"] == CLUSTER_LABEL and cluster in expression["values"]:
+                return cluster
+        except (KeyError, IndexError):
+            return None
         return None
 
     def delete_workload(self, name: str) -> None:
