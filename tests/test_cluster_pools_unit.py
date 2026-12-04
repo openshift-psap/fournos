@@ -1,9 +1,11 @@
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import Mock, call
 
 import pytest
+from kubernetes.client.exceptions import ApiException
 
-from fournos.core.kueue import KueueClient
+from fournos.core.kueue import ClusterPoolError, KueueClient
 from fournos.handlers.lifecycle import on_create, reconcile_pending
 from fournos.handlers.resolving import _create_workload_and_transition
 from fournos.settings import settings
@@ -23,8 +25,12 @@ class FakeK8sClient:
         self.body = None
 
     def get_namespaced_custom_object(self, *, plural, **kwargs):
-        assert plural == "localqueues"
         assert kwargs["namespace"] == settings.workload_namespace
+        if plural == "workloads":
+            if self.body is None or self.body["metadata"]["name"] != kwargs["name"]:
+                raise ApiException(status=404)
+            return self.body
+        assert plural == "localqueues"
         assert kwargs["name"] == settings.kueue_local_queue_name
         return {"spec": {"clusterQueue": self.cluster_queue_name}}
 
@@ -50,7 +56,7 @@ class FakeK8sClient:
         return self.body
 
 
-def _queue_flavor(name: str, gpu_quota: int) -> dict:
+def _queue_flavor(name: str, gpu_quota: int | str) -> dict:
     return {
         "name": name,
         "resources": [
@@ -80,9 +86,9 @@ def test_pool_members_respect_gpu_type_and_local_queue() -> None:
                                 "fournos/cluster-slot",
                             ],
                             "flavors": [
-                                _queue_flavor("cluster-a", 4),
+                                _queue_flavor("cluster-a", "1k"),
                                 _queue_flavor("cluster-b", 4),
-                                _queue_flavor("cluster-disabled", 0),
+                                _queue_flavor("cluster-disabled", "0m"),
                                 _queue_flavor("not-in-pool", 8),
                             ],
                         }
@@ -367,6 +373,55 @@ def test_pool_with_no_eligible_member_fails_in_job_status(
         "no members with 'h100' GPU and cluster-slot quota" in patch.status["message"]
     )
     assert patch.status["conditions"][0]["reason"] == "InvalidClusterPool"
+
+
+@pytest.mark.parametrize("existing_owner", ["job-uid", "previous-job-uid"])
+def test_pool_retry_checks_existing_workload_before_pool_lookup(
+    pool_kueue, monkeypatch, existing_owner
+) -> None:
+    monkeypatch.setattr(ctx, "kueue", pool_kueue)
+    spec = {"exclusive": False, "clusterPool": "rhaiis-cpt-pool"}
+    previous = {"metadata": {"name": "pool-job", "uid": existing_owner}}
+    pending = SimpleNamespace(status={})
+    _create_workload_and_transition(spec, "pool-job", [], pending, previous, "h200", 1)
+    assert pending.status["phase"] == "Pending"
+
+    original = pool_kueue.get_workload("pool-job")
+    discover_pool = Mock(side_effect=ClusterPoolError("Pool lookup temporarily failed"))
+    monkeypatch.setattr(pool_kueue, "list_cluster_pool_members", discover_pool)
+    retry = SimpleNamespace(status={})
+    body = {"metadata": {"name": "pool-job", "uid": "job-uid"}}
+    _create_workload_and_transition(spec, "pool-job", [], retry, body, "h200", 1)
+
+    discover_pool.assert_not_called()
+    assert pool_kueue.get_workload("pool-job") is original
+    if existing_owner == "job-uid":
+        assert retry.status["phase"] == "Pending"
+    else:
+        assert retry.status["phase"] == "Failed"
+        assert "different owner" in retry.status["message"]
+
+
+@pytest.mark.parametrize(
+    "failure", [ApiException(status=409), ClusterPoolError("Pool membership changed")]
+)
+def test_pool_retry_adopts_workload_created_by_another_reconcile(
+    monkeypatch, failure
+) -> None:
+    existing = Mock(side_effect=[None, {"metadata": {"name": "pool-job"}}])
+    kueue = SimpleNamespace(
+        get_owned_workload_or_none=existing,
+        create_workload=Mock(side_effect=failure),
+    )
+    monkeypatch.setattr(ctx, "kueue", kueue)
+    spec = {"exclusive": False, "clusterPool": "rhaiis-cpt-pool"}
+    body = {"metadata": {"name": "pool-job", "uid": "job-uid"}}
+    patch = SimpleNamespace(status={})
+
+    _create_workload_and_transition(spec, "pool-job", [], patch, body, "h200", 1)
+
+    assert patch.status["phase"] == "Pending"
+    assert existing.call_args_list == [call("pool-job", "job-uid")] * 2
 
 
 def test_sample_cluster_queue_keeps_gpu_and_slot_quotas_per_flavor() -> None:

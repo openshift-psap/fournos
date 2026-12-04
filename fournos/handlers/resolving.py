@@ -258,21 +258,49 @@ def _validate_secret_refs(spec, name, conditions, patch):
     return True
 
 
-def _create_workload_and_transition(
-    spec, name, conditions, patch, body, gpu_type, gpu_count
-):
-    """Create the Kueue Workload and transition to Pending."""
+def _ensure_workload(spec, name, body, gpu_type, gpu_count) -> bool:
+    owner = owner_ref(body)
+    cluster = spec.get("cluster")
+    pool = spec.get("clusterPool")
+    pool_only = bool(pool) and not cluster
+
+    # Creation may have succeeded before the Pending status patch was saved.
+    # Reuse its placement even if pool membership or quota has since changed.
+    if pool_only and ctx.kueue.get_owned_workload_or_none(name, owner["uid"]):
+        return True
+
     try:
         ctx.kueue.create_workload(
             name=name,
             gpu_type=gpu_type,
             gpu_count=gpu_count,
-            cluster=spec.get("cluster"),
-            cluster_pool=spec.get("clusterPool"),
+            cluster=cluster,
+            cluster_pool=pool,
             exclusive=spec["exclusive"],
             priority=spec.get("priority"),
-            owner_ref=owner_ref(body),
+            owner_ref=owner,
         )
+    except ClusterPoolError:
+        if not pool_only or not ctx.kueue.get_owned_workload_or_none(
+            name, owner["uid"]
+        ):
+            raise
+    except client.exceptions.ApiException as exc:
+        if exc.status != 409:
+            raise
+        if pool_only:
+            # Another reconcile may have created it after our initial read.
+            return ctx.kueue.get_owned_workload_or_none(name, owner["uid"]) is not None
+    return True
+
+
+def _create_workload_and_transition(
+    spec, name, conditions, patch, body, gpu_type, gpu_count
+):
+    """Ensure the Kueue Workload exists before transitioning to Pending."""
+    try:
+        if not _ensure_workload(spec, name, body, gpu_type, gpu_count):
+            return
     except ClusterPoolError as exc:
         _resolve_failed(patch, conditions, name, str(exc), reason="InvalidClusterPool")
         return
@@ -289,23 +317,15 @@ def _create_workload_and_transition(
         )
         return
     except client.exceptions.ApiException as exc:
-        # The 409 in that case means that the Workload already exists in Kueue.
-        # This may happen when the reconciliation loop re-enters this function for a FJob that has been already processed in a previous iteration:
-        # the Workload was created, but the status patch (setting phase=Pending) may have not been persisted yet.
-        # Passing on 409 allows the execution to proceed to phase setting, which applies the correct status in an idempotent way.
-        # This is essentially a create-if-not-exists pattern: the first creation wins, subsequent attempts skip the API call and just ensure the status is set correctly.
-        if exc.status == 409:
-            pass
-        else:
-            _resolve_failed(
-                patch,
-                conditions,
-                name,
-                f"Failed to create Workload: {exc.reason}",
-                reason="WorkloadFailed",
-                cond_message=f"Workload creation failed: {exc.reason}",
-            )
-            return
+        _resolve_failed(
+            patch,
+            conditions,
+            name,
+            f"Failed to create Workload: {exc.reason}",
+            reason="WorkloadFailed",
+            cond_message=f"Workload creation failed: {exc.reason}",
+        )
+        return
 
     set_condition(
         patch,
