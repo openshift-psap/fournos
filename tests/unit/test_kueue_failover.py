@@ -56,10 +56,13 @@ def api():
     [
         (100, None),
         ("100", None),
+        ("1k", None),
         (None, None),
         ("invalid", None),
+        ("0x", None),
         (0, ["backup"]),
         ("0", ["backup"]),
+        ("0m", ["backup"]),
     ],
 )
 def test_only_explicit_zero_primary_quota_enables_pool(api, quota, targets):

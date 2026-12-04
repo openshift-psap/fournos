@@ -2,9 +2,10 @@ from __future__ import annotations
 
 import logging
 from copy import deepcopy
-from decimal import Decimal, InvalidOperation
+from decimal import InvalidOperation
 
 from kubernetes import client
+from kubernetes.utils.quantity import parse_quantity
 
 from fournos.core.constants import (
     CLUSTER_SLOT_RESOURCE,
@@ -170,6 +171,22 @@ class KueueClient:
                 return None
             raise
 
+    def get_owned_workload_or_none(self, name: str, owner_uid: str) -> dict | None:
+        workload = self.get_workload_or_none(name)
+        if workload is None:
+            return None
+        metadata = workload["metadata"]
+        if metadata.get("deletionTimestamp"):
+            return None
+        if any(
+            ref.get("controller") and ref.get("uid") == owner_uid
+            for ref in metadata.get("ownerReferences", [])
+        ):
+            return workload
+        raise ClusterPoolError(
+            f"Workload {name!r} already exists with a different owner"
+        )
+
     def list_workloads(self) -> list[dict]:
         result = self._k8s.list_namespaced_custom_object(
             group=KUEUE_GROUP,
@@ -322,15 +339,15 @@ class KueueClient:
             for quota in flavor.get("resources", []):
                 if quota["name"] == CLUSTER_SLOT_RESOURCE:
                     try:
-                        return Decimal(str(quota.get("nominalQuota"))) == 0
-                    except InvalidOperation:
+                        return parse_quantity(str(quota.get("nominalQuota"))) == 0
+                    except (InvalidOperation, TypeError, ValueError):
                         return False
         return False
 
     @staticmethod
     def _positive_quota(value: object) -> bool:
         try:
-            return Decimal(str(value)) > 0
+            return parse_quantity(str(value)) > 0
         except (InvalidOperation, TypeError, ValueError):
             return False
 
