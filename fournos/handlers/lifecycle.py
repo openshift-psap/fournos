@@ -25,7 +25,7 @@ from fournos.core.constants import (
     Phase,
 )
 from fournos.core.duration import parse_duration
-from fournos.core.kueue import KueueClient
+from fournos.core.kueue import ClusterPoolError, KueueClient
 from fournos.settings import settings
 from fournos.state import ctx
 
@@ -95,9 +95,18 @@ def on_create(spec, name, namespace, status, patch, body):
         return
 
     cluster = spec.get("cluster")
+    cluster_pool = spec.get("clusterPool")
     exclusive = spec["exclusive"]
     lock_only = is_lock_only(spec)
     clusterless = spec.get("clusterless", False)
+
+    if lock_only and cluster_pool:
+        set_terminal_phase(
+            patch,
+            Phase.FAILED,
+            "lockOnly jobs require a single cluster and cannot use clusterPool",
+        )
+        return
 
     if lock_only and not cluster:
         set_terminal_phase(
@@ -135,6 +144,10 @@ def on_create(spec, name, namespace, status, patch, body):
                 cluster,
                 "clusterless: true cannot be combined with cluster specification",
             ),
+            (
+                cluster_pool,
+                "clusterless: true cannot be combined with clusterPool specification",
+            ),
         ]:
             if cond:
                 set_terminal_phase(patch, Phase.FAILED, msg)
@@ -142,9 +155,11 @@ def on_create(spec, name, namespace, status, patch, body):
         patch.status["phase"] = Phase.RESOLVING
         patch.status["message"] = "Resolving job requirements"
         return
-    if exclusive and not cluster:
+    if exclusive and not cluster and not cluster_pool:
         set_terminal_phase(
-            patch, Phase.FAILED, "exclusive: true requires 'cluster' to be set"
+            patch,
+            Phase.FAILED,
+            "exclusive: true requires either 'cluster' or 'clusterPool' to be set",
         )
         return
 
@@ -161,7 +176,7 @@ def on_create(spec, name, namespace, status, patch, body):
             set_terminal_phase(patch, Phase.FAILED, f"Cluster '{cluster}' not found")
             return
 
-    if exclusive:
+    if exclusive and cluster:
         patch.meta.setdefault("labels", {})[LABEL_EXCLUSIVE_CLUSTER] = cluster
 
     if lock_only:
@@ -401,6 +416,7 @@ def _pending_status(
     wl_message: str,
     cluster: str | None,
     exclusive: bool,
+    cluster_pool: str | None = None,
     locker: str | None = None,
 ) -> tuple[str, str]:
     """Return (user_message, log_message) with cluster-slot context when applicable."""
@@ -434,11 +450,18 @@ def _pending_status(
             )
     elif is_slot_issue:
         user_msg = (
-            "All eligible clusters are exclusively locked, waiting for availability"
+            f"All eligible clusters in cluster pool {cluster_pool} are unavailable, "
+            "waiting for availability"
+            if cluster_pool
+            else "All eligible clusters are exclusively locked, waiting for availability"
         )
         log_msg = "hardware-only job blocked by exclusive locks (slot contention)"
     else:
-        user_msg = f"Waiting for admission: {wl_message}"
+        user_msg = (
+            f"Waiting for admission in cluster pool {cluster_pool}: {wl_message}"
+            if cluster_pool
+            else f"Waiting for admission: {wl_message}"
+        )
         log_msg = "Workload pending admission"
 
     return user_msg, log_msg
@@ -451,19 +474,56 @@ def reconcile_pending(spec, name, status, patch, body):
         return
 
     conditions = list(status.get("conditions") or [])
+    cluster = spec.get("cluster")
+    cluster_pool = spec.get("clusterPool")
 
     if not KueueClient.is_admitted(wl):
         wl_reason, wl_message = KueueClient.get_pending_message(wl)
-        cluster = spec.get("cluster")
-        locker = None
-        if cluster and CLUSTER_SLOT_RESOURCE in wl_message:
-            locker = _find_exclusive_locker(cluster, name)
-        new_msg, log_msg = _pending_status(
-            wl_message,
-            cluster,
-            spec["exclusive"],
-            locker,
-        )
+        slot_contention = CLUSTER_SLOT_RESOURCE in wl_message
+        fallback_pool = cluster_pool if not is_lock_only(spec) else None
+        fallback_targets = None
+        if (
+            cluster
+            and (fallback_pool or slot_contention)
+            and not KueueClient.has_quota_reservation(wl)
+        ):
+            try:
+                fallback_targets = ctx.kueue.get_fallback_targets(
+                    wl["spec"]["queueName"],
+                    cluster,
+                    fallback_pool,
+                    (spec.get("hardware") or {}).get("gpuType"),
+                )
+            except ClusterPoolError as exc:
+                logger.warning(
+                    "Job %s: couldn't check fallback placement: %s", name, exc
+                )
+            if fallback_pool and not ctx.kueue.update_workload_targets(
+                wl, cluster, fallback_targets or []
+            ):
+                return
+
+        if fallback_targets is not None:
+            wl_reason = "PrimaryClusterUnavailable"
+            new_msg = f"Cluster {cluster} has zero configured slot quota. " + (
+                f"Waiting for admission in cluster pool {fallback_pool}"
+                if fallback_pool
+                else f"Waiting for cluster {cluster} to reopen"
+            )
+            log_msg = new_msg
+        else:
+            locker = (
+                _find_exclusive_locker(cluster, name)
+                if cluster and slot_contention
+                else None
+            )
+            new_msg, log_msg = _pending_status(
+                wl_message,
+                cluster,
+                spec["exclusive"],
+                cluster_pool=cluster_pool if not cluster else None,
+                locker=locker,
+            )
         if status.get("message") != new_msg:
             patch.status["message"] = new_msg
             set_condition(
@@ -478,25 +538,34 @@ def reconcile_pending(spec, name, status, patch, body):
         return
 
     # --- Workload admitted ---
-    assigned_cluster = KueueClient.get_assigned_flavor(wl)
+    assigned_cluster = KueueClient.get_assigned_flavor(
+        wl, pooled=bool(cluster_pool), primary=cluster
+    )
+    if cluster and not cluster_pool and assigned_cluster != cluster:
+        assigned_cluster = None
     if not assigned_cluster:
-        set_terminal_phase(
-            patch, Phase.FAILED, "Workload admitted but no flavor assigned"
+        message = (
+            f"Workload admission did not assign one member of cluster pool {cluster_pool!r}"
+            if cluster_pool
+            else "Workload admitted but no flavor assigned"
         )
+        set_terminal_phase(patch, Phase.FAILED, message)
         set_condition(
             patch,
             conditions,
             COND_WORKLOAD_ADMITTED,
             "False",
             "NoFlavorAssigned",
-            "Workload was admitted but no ResourceFlavor was assigned",
+            message,
         )
         ctx.kueue.delete_workload(name)
-        logger.error("Job %s: admitted without assigned flavor", name)
+        logger.error("Job %s: %s", name, message)
         return
 
     patch.status["phase"] = Phase.ADMITTED
     patch.status["cluster"] = assigned_cluster
+    if cluster_pool and spec["exclusive"]:
+        patch.meta.setdefault("labels", {})[LABEL_EXCLUSIVE_CLUSTER] = assigned_cluster
     patch.status["message"] = (
         f"Workload admitted, assigned to cluster {assigned_cluster}"
     )
