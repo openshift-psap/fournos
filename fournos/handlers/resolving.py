@@ -13,6 +13,7 @@ from kubernetes import client
 
 from fournos.core.constants import Phase
 from fournos.core.kueue import ClusterPoolError
+from fournos.core.labels import job_annotations, job_labels
 from fournos.core.resolve import ResolveClient
 from fournos.core.tekton import ANNOTATION_RESOLVE_IMAGE
 from fournos.state import ctx
@@ -93,6 +94,8 @@ def _ensure_resolve_job(spec, name, conditions, patch, body):
             name=name,
             owner_ref=owner_ref(body),
             image=resolve_image,
+            labels=job_labels(spec),
+            annotations=job_annotations(spec),
         )
     except client.exceptions.ApiException as exc:
         if exc.status == 409:
@@ -279,6 +282,8 @@ def _ensure_workload(spec, name, body, gpu_type, gpu_count) -> bool:
             exclusive=spec["exclusive"],
             priority=spec.get("priority"),
             owner_ref=owner,
+            labels=job_labels(spec),
+            annotations=job_annotations(spec),
         )
     except ClusterPoolError:
         if not pool_only or not ctx.kueue.get_owned_workload_or_none(

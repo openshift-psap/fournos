@@ -8,10 +8,10 @@ from kubernetes.utils.quantity import parse_quantity
 
 from fournos.core.constants import (
     CLUSTER_SLOT_RESOURCE,
-    LABEL_JOB_NAME,
     LABEL_MANAGED_BY,
     MAX_CLUSTER_SLOTS,
 )
+from fournos.core.labels import base_labels
 from fournos.settings import settings
 
 logger = logging.getLogger(__name__)
@@ -73,6 +73,8 @@ class KueueClient:
         exclusive: bool = True,
         priority: str | None = None,
         owner_ref: dict | None = None,
+        labels: dict[str, str] | None = None,
+        annotations: dict[str, str] | None = None,
     ) -> dict:
         if cluster and cluster_pool:
             raise ClusterPoolError("cluster and clusterPool are mutually exclusive")
@@ -131,10 +133,11 @@ class KueueClient:
             "namespace": settings.workload_namespace,
             "labels": {
                 "kueue.x-k8s.io/queue-name": settings.kueue_local_queue_name,
-                LABEL_MANAGED_BY: "fournos",
-                LABEL_JOB_NAME: name,
+                **base_labels(name, labels),
             },
         }
+        if annotations:
+            metadata["annotations"] = annotations
         if owner_ref:
             metadata["ownerReferences"] = [owner_ref]
 
