@@ -49,6 +49,7 @@ Jobs are submitted as `FournosJob` custom resources ([manifests/crd.yaml](manife
 | `spec.executionEngine`                       | yes          | Execution engine configuration. The single top-level key is the engine name (e.g. `forge`); its value is opaque engine-specific config passed through as-is. |
 | `spec.env`                   | no           | Environment variables available to the execution engine (read from the FournosJob spec via K8s API) |
 | `spec.cluster`               |              | Pin to a specific cluster (Kueue ResourceFlavor). Since `exclusive` defaults to `true`, this also locks the cluster — set `exclusive: false` for shared access. |
+| `spec.clusterPool`           |              | Select a named pool of eligible clusters. |
 | `spec.hardware.gpuType`      |              | Short GPU model name (e.g. `a100`, `h200`). The operator adds the resource prefix automatically. |
 | `spec.hardware.gpuCount`     | with gpuType | Number of GPUs (minimum 1)                                                                       |
 | `spec.owner`                 | no           | Team or individual that owns this job                                                            |
@@ -56,13 +57,13 @@ Jobs are submitted as `FournosJob` custom resources ([manifests/crd.yaml](manife
 | `spec.pipeline`              | no           | Tekton Pipeline name (default: `fournos-full`). The Pipeline must carry a `fournos.dev/resolve-image` annotation with the full image reference for the resolve Job. |
 | `spec.priority`              | no           | Kueue WorkloadPriorityClass name                                                                 |
 | `spec.secretRefs`            | no           | Vault-synced K8s Secret names (`vault-<entry>`) to mount into the pipeline. Populated by the execution engine during the Resolving phase. Each must be a K8s Secret with `fournos.dev/vault-entry=true` in `FOURNOS_SECRETS_NAMESPACE`. During the Admitted phase the operator copies them into the operator namespace and mounts them as a projected volume at `/var/run/secrets/fournos/<entry-name>/`. |
-| `spec.exclusive`             | no (default `true`) | If `true`, locks the target cluster so no other FournosJob can run there. Requires `spec.cluster`. Hardware is optional — when omitted the Workload only requests cluster-slot resources for locking. |
+| `spec.exclusive`             | no (default `true`) | If `true`, locks the selected cluster so no other FournosJob can run there. Requires `spec.cluster` or `spec.clusterPool`. Without a GPU request the Workload reserves only cluster slots. |
 | `spec.scheduledStartTime`    | no           | ISO 8601 UTC timestamp. When set, the job stays in `Scheduled` phase until this time, then proceeds to `Resolving`. Mutually exclusive with `schedule`. |
 | `spec.schedule`              | no           | Cron expression for recurring execution (e.g. `0 20 * * *`). The job enters `Recurring` phase and creates child FournosJobs on each cron tick, labeled with `fournos.dev/recurring-parent`. Mutually exclusive with `scheduledStartTime`. |
 | `spec.shutdown`              | no           | Shutdown action: `Stop` (graceful, runs finally tasks) or `Terminate` (immediate, skips finally tasks). Both wait for the PipelineRun to finish before releasing Kueue quota. |
 
 
-`spec.hardware` is required unless the job uses exclusive cluster locking (`exclusive: true` + `cluster`), in which case it may be omitted — the Workload only needs cluster-slot resources. Every job passes through the mandatory Resolving phase where the execution engine populates `spec.hardware` (if not already set) and `spec.secretRefs` directly on the FournosJob. Since `exclusive` defaults to `true`, any job with `spec.cluster` locks the cluster exclusively — including jobs that also specify `spec.hardware`. Set `exclusive: false` for shared access. Jobs without `spec.cluster` must set `exclusive: false`.
+During Resolving, the execution engine can populate `spec.hardware` and `spec.secretRefs` on the FournosJob. A job requesting GPUs through Kueue must name a cluster or pool, including when the execution engine supplies the hardware requirements. Set `exclusive: false` for shared access.
 
 `metadata.name` is the unique identifier for the job. Use `metadata.generateName` for auto-generated unique names (e.g. `generateName: nightly-benchmark-` produces `nightly-benchmark-x7k2m`). `spec.displayName` is a human-readable label for external correlation — it does not need to be unique. The execution engine reads it directly from the FournosJob spec via the K8s API.
 
@@ -113,21 +114,21 @@ kubectl delete fournosjob <name>     # cleanup
 
 ## 4. Scheduling
 
-All jobs flow through Kueue — there is one scheduling path with different constraint levels:
+For jobs scheduled through Kueue, the Workload carries the placement and resource requirements.
 
 
-| User specifies                                       | Workload nodeSelector                          | Kueue behavior                                                          |
+| User specifies                                       | Workload placement                             | Kueue behavior                                                          |
 | ---------------------------------------------------- | ---------------------------------------------- | ----------------------------------------------------------------------- |
 | `cluster` (default: exclusive)                       | `fournos.dev/cluster: cluster-1`               | Locks the cluster (100 cluster-slots). Hardware optional — GPU request included only if set. |
 | `cluster` + `hardware` (default: exclusive)          | `fournos.dev/cluster: cluster-1` + GPU request | Locks the cluster (100 cluster-slots) and requests specific GPUs.       |
 | `exclusive: false` + `cluster` + `hardware`          | `fournos.dev/cluster: cluster-1` + GPU request | Shared access (1 cluster-slot) with specific hardware on a specific cluster. |
-| `exclusive: false` + `hardware` (no cluster)         | *(none)*                                       | All flavors with enough GPU quota are eligible. Kueue picks first fit.  |
+| `clusterPool` + `hardware`                           | Node affinity for eligible pool members        | Kueue fits the complete GPU request on one member of the named pool. |
 | `clusterless: true` (no cluster)                     | *(none)*                                       | Bypasses Kueue entirely. Runs on hub cluster without target cluster access. |
 
 
 Each ResourceFlavor has `spec.nodeLabels: { fournos.dev/cluster: <name> }`. When `cluster` is specified, the operator sets a matching `nodeSelector` on the Workload's podSet template so Kueue constrains admission to that flavor.
 
-Because `exclusive` defaults to `true`, any job with `spec.cluster` automatically locks the assigned cluster — including jobs that also specify `spec.hardware`. To get shared access (multiple jobs on the same cluster), set `exclusive: false` explicitly. Jobs without `spec.cluster` must set `exclusive: false` (since exclusive mode requires a cluster target). Hardware is always required for non-exclusive jobs — only exclusive cluster-locked jobs and clusterless jobs (`clusterless: true`) may omit it.
+An exclusive job locks the selected cluster. A shared job can omit both placement fields if it requests cluster slots alone.
 
 ### Clusterless Jobs
 
@@ -169,7 +170,7 @@ Jobs default to `spec.exclusive: true` (requires `spec.cluster`). The operator e
 This means Kueue itself enforces exclusivity atomically:
 - While an exclusive Workload holds all 100 slots, no other Workload can be admitted to that cluster (0 slots remaining).
 - An exclusive Workload cannot be admitted while any other Workload holds even 1 slot on that cluster (only 99 slots available, but 100 needed).
-- Hardware-only jobs are automatically steered to clusters with available slots — no operator-side anti-affinity is needed.
+- Kueue selects a pool member only when that member has enough free cluster slots and any requested GPUs.
 
 The lock is implicitly released when the exclusive job completes and the operator deletes its Workload, freeing all 100 slots. No operator-level blocking phase, labels, or in-memory state is required.
 
@@ -272,7 +273,7 @@ Kopf handlers registered in `operator.py`:
 
 The timer's `when` guard ensures it stops firing once the job reaches a terminal phase (`Succeeded`, `Failed`, or `Stopped`), so completed jobs have zero ongoing overhead.
 
-Validation failures (unknown cluster, `exclusive` without `cluster`) result in immediate `phase=Failed` with a descriptive `message` during `on_create`. Hardware and secretRef validation failures occur during the Resolving phase after the resolve Job completes.
+An unknown cluster or an exclusive job without a cluster or pool fails during `on_create`. A GPU job without a target fails during Resolving, after the resolve Job completes and before Fournos creates its Workload. Hardware and secret reference validation also occur during Resolving.
 
 ### Resource GC
 
@@ -474,7 +475,7 @@ README.md
 - **Timer-based reconciliation** — the operator polls Workload admission and PipelineRun completion via a kopf timer (5s interval), eliminating the need for callback tasks or watch streams on third-party resources
 - **Operator cleans up on completion** — Kueue Workloads are deleted when the PipelineRun reaches a terminal state, releasing quota without relying on external callbacks
 - **ownerReferences for cascade deletion** — Workloads, PipelineRuns, resolve Jobs, and copied secrets all carry `ownerReferences` pointing at their FournosJob, so Kubernetes automatically cascade-deletes them when the job is removed
-- **Exclusive locking via Kueue semaphore** — each cluster flavor has 100 `fournos/cluster-slot` units. Non-exclusive jobs request 1 slot; exclusive jobs (the default) request all 100. Kueue enforces mutual exclusion atomically — no operator-level blocking, labels, or in-memory state needed. Hardware-only jobs are automatically steered to clusters with available slots. Exclusive jobs with a cluster may omit hardware — the Workload only needs cluster-slot resources for locking.
+- **Exclusive locking via Kueue semaphore** — each cluster flavor has 100 `fournos/cluster-slot` units. Non-exclusive jobs request 1 slot. Exclusive jobs (the default) request all 100. Kueue enforces mutual exclusion atomically. An exclusive job without a GPU request reserves only cluster slots on the selected cluster.
 - **Shutdown via spec field** — the `spec.shutdown` enum supports two modes: `Stop` (Tekton `CancelledRunFinally` — runs `finally` cleanup tasks) and `Terminate` (Tekton `Cancelled` — skips `finally` tasks). Both transition to an intermediate `Stopping` phase while the PipelineRun winds down. The Workload (and its quota) is kept alive until the PipelineRun completes, ensuring the cluster slot is not released prematurely. Only then does the operator delete the Workload and set `phase=Stopped`. The enum is extensible for future shutdown strategies. The FournosJob stays around in `Stopped` phase for inspection, unlike deletion which cascades and removes the record.
 - **Mandatory Resolving phase** — every job passes through a `Resolving` phase before entering `Pending`. During this phase, a resolve K8s Job runs to determine hardware requirements (`gpuType`, `gpuCount`) and secret references (`secretRefs`). The resolve image is specified by the `fournos.dev/resolve-image` annotation on the Tekton Pipeline (selected via `spec.pipeline`). The resolve Job patches these values directly into the FournosJob spec (hardware only when not already user-provided). The operator validates them after the Job completes. Failed resolve Jobs are preserved for debugging.
 - **Vault-based secret management with cross-namespace injection** — pipeline secrets originate in a HashiCorp Vault and are synced to K8s Secrets on demand via `hacks/sync_vault_secrets.py` into a dedicated secrets namespace (`FOURNOS_SECRETS_NAMESPACE`, default `psap-secrets`). The K8s Secret name uses a `vault-` prefix followed by the Vault entry name (e.g. `vault-my-creds`); entries that are not valid DNS-1123 names are rejected during sync. Each synced Secret carries a `fournos.dev/vault-entry=true` label. Secret references are populated by the execution engine during the Resolving phase on `spec.secretRefs`. The operator validates them in the secrets namespace before creating the Workload (during Resolving). During the Admitted phase, the operator copies each referenced secret from the secrets namespace into the operator namespace with a per-job name (`<fjob-name>-<secret-name>`) and `ownerReferences` to the FournosJob for automatic cleanup. The copies are combined into a single projected volume (`vault-secrets`) mounted at `/var/run/secrets/fournos/<entry-name>/<key>`, with each secret's keys placed under a subdirectory matching its original name. This avoids key collisions across secrets and works with a static `volumeMount` in the Task YAML regardless of how many secrets a job uses. An empty projected volume (no secrets) is always emitted so the static mount never fails. Missing or non-vault refs fail the job during Resolving rather than creating a broken PipelineRun.
