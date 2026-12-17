@@ -7,7 +7,10 @@ from kubernetes.client.exceptions import ApiException
 
 from fournos.core.kueue import ClusterPoolError, KueueClient
 from fournos.handlers.lifecycle import on_create, reconcile_pending
-from fournos.handlers.resolving import _create_workload_and_transition
+from fournos.handlers.resolving import (
+    _create_workload_and_transition,
+    reconcile_resolving,
+)
 from fournos.settings import settings
 from fournos.state import ctx
 
@@ -39,6 +42,8 @@ class FakeK8sClient:
         return next(queue for queue in self.queues if queue["metadata"]["name"] == name)
 
     def list_cluster_custom_object(self, *, plural, **kwargs):
+        if plural == "clusterqueues":
+            return {"items": self.queues}
         if plural == "resourceflavors":
             key, _, value = kwargs["label_selector"].partition("=")
             assert key == "fournos.dev/cluster-pool"
@@ -278,23 +283,40 @@ def test_exclusive_cluster_pool_can_request_slots_only(pool_kueue) -> None:
 
 
 @pytest.mark.parametrize(
-    ("assignments", "assigned"),
+    ("gpu_requested", "assignments", "assigned"),
     [
-        ({"fournos/cluster-slot": "hera"}, "hera"),
-        ({"fournos/cluster-slot": "zeus", "fournos/gpu-h200": "zeus"}, "zeus"),
-        ({"fournos/cluster-slot": "outside-pool"}, None),
-        ({"fournos/gpu-h200": "hera"}, None),
-        ({"fournos/cluster-slot": "hera", "fournos/gpu-h200": "zeus"}, None),
+        (False, {"pods": "default", "fournos/cluster-slot": "hera"}, "hera"),
+        (
+            True,
+            {
+                "pods": "default",
+                "fournos/cluster-slot": "zeus",
+                "fournos/gpu-h200": "zeus",
+            },
+            "zeus",
+        ),
+        (False, {"fournos/cluster-slot": "outside-pool"}, None),
+        (True, {"fournos/gpu-h200": "hera"}, None),
+        (
+            True,
+            {
+                "pods": "default",
+                "fournos/cluster-slot": "hera",
+                "fournos/gpu-h200": "zeus",
+            },
+            None,
+        ),
+        (True, {"pods": "default", "fournos/cluster-slot": "hera"}, None),
     ],
 )
 def test_pooled_admission_locks_only_one_member(
-    pool_kueue, monkeypatch, assignments, assigned
+    pool_kueue, monkeypatch, gpu_requested, assignments, assigned
 ) -> None:
     workload = pool_kueue.create_workload(
         name="pool-job",
         cluster_pool="rhaiis-cpt-pool",
-        gpu_type="h200" if "fournos/gpu-h200" in assignments else None,
-        gpu_count=8 if "fournos/gpu-h200" in assignments else 0,
+        gpu_type="h200" if gpu_requested else None,
+        gpu_count=8 if gpu_requested else 0,
         exclusive=True,
     )
     workload["status"] = {
@@ -324,6 +346,20 @@ def test_pooled_admission_locks_only_one_member(
         assert "did not assign one member" in patch.status["message"]
         assert patch.meta == {}
         assert released == ["pool-job"]
+
+
+def test_pinned_admission_uses_the_cluster_slot_flavor() -> None:
+    workload = {
+        "status": {
+            "admission": {
+                "podSetAssignments": [
+                    {"flavors": {"pods": "default", "fournos/cluster-slot": "hera"}}
+                ]
+            }
+        }
+    }
+
+    assert KueueClient.get_assigned_flavor(workload) == "hera"
 
 
 def test_cluster_pool_and_specific_cluster_are_mutually_exclusive() -> None:
@@ -373,6 +409,59 @@ def test_pool_with_no_eligible_member_fails_in_job_status(
         "no members with 'h100' GPU and cluster-slot quota" in patch.status["message"]
     )
     assert patch.status["conditions"][0]["reason"] == "InvalidClusterPool"
+
+
+@pytest.mark.parametrize(
+    ("method", "resource", "status_code"),
+    [
+        ("get_namespaced_custom_object", "localqueues", 503),
+        ("get_cluster_custom_object", "clusterqueues", 503),
+        ("list_cluster_custom_object", "resourceflavors", 503),
+        ("list_cluster_custom_object", "clusterqueues", 503),
+        ("list_cluster_custom_object", "resourceflavors", 403),
+    ],
+)
+def test_pool_resolution_retries_temporary_api_errors(
+    pool_kueue, monkeypatch, method, resource, status_code
+) -> None:
+    monkeypatch.setattr(ctx, "kueue", pool_kueue)
+    resolve_job = {"status": {"conditions": [{"type": "Complete", "status": "True"}]}}
+    monkeypatch.setattr(
+        ctx, "resolve", Mock(get_job_or_none=Mock(return_value=resolve_job))
+    )
+    original = getattr(pool_kueue._k8s, method)
+
+    def unavailable(**kwargs):
+        if kwargs["plural"] == resource:
+            raise ApiException(status=status_code)
+        return original(**kwargs)
+
+    spec = {
+        "exclusive": False,
+        "clusterPool": "rhaiis-cpt-pool",
+        "hardware": {"gpuType": "h200", "gpuCount": 1},
+    }
+    body = {"metadata": {"name": "pool-job", "uid": "job-uid"}}
+    status = {"phase": "Resolving"}
+    first = SimpleNamespace(status={})
+    with monkeypatch.context() as temporary:
+        temporary.setattr(pool_kueue._k8s, method, unavailable)
+        reconcile_resolving(spec, "pool-job", status, first, body)
+
+    assert pool_kueue.get_workload_or_none("pool-job") is None
+    if status_code == 403:
+        assert first.status["phase"] == "Failed"
+        assert first.status["conditions"][0]["reason"] == "InvalidClusterPool"
+        return
+
+    status.update(first.status)
+    assert status["phase"] == "Resolving"
+    assert status["conditions"][0]["reason"] == "KueueUnavailable"
+    retry = SimpleNamespace(status={})
+    reconcile_resolving(spec, "pool-job", status, retry, body)
+
+    assert retry.status["phase"] == "Pending"
+    assert pool_kueue.get_workload_or_none("pool-job") is not None
 
 
 @pytest.mark.parametrize("existing_owner", ["job-uid", "previous-job-uid"])

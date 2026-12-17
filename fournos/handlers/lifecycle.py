@@ -521,7 +521,7 @@ def reconcile_pending(spec, name, status, patch, body):
             message,
         )
         ctx.kueue.delete_workload(name)
-        logger.error("Job %s: %s", name, message)
+        logger.error("Invalid Kueue admission for job %s: %s", name, message)
         return
 
     patch.status["phase"] = Phase.ADMITTED

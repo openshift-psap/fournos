@@ -31,6 +31,10 @@ class ClusterPoolError(ValueError):
     """A pool target cannot be resolved in the configured queue."""
 
 
+def is_retryable_api_error(exc: client.exceptions.ApiException) -> bool:
+    return exc.status in (408, 429, 500, 502, 503, 504)
+
+
 class KueueClient:
     def __init__(self, k8s_client: client.CustomObjectsApi) -> None:
         self._k8s = k8s_client
@@ -110,23 +114,7 @@ class KueueClient:
                     f"Cluster pool {cluster_pool!r} has no members with {resources} quota "
                     f"in LocalQueue {settings.kueue_local_queue_name!r}"
                 )
-            pod_spec["affinity"] = {
-                "nodeAffinity": {
-                    "requiredDuringSchedulingIgnoredDuringExecution": {
-                        "nodeSelectorTerms": [
-                            {
-                                "matchExpressions": [
-                                    {
-                                        "key": CLUSTER_LABEL,
-                                        "operator": "In",
-                                        "values": members,
-                                    }
-                                ]
-                            }
-                        ]
-                    }
-                }
-            }
+            pod_spec["affinity"] = self._pool_affinity(members)
 
         metadata: dict = {
             "name": name,
@@ -277,6 +265,8 @@ class KueueClient:
                 label_selector=f"{CLUSTER_POOL_LABEL}={pool}",
             )
         except client.exceptions.ApiException as exc:
+            if is_retryable_api_error(exc):
+                raise
             raise ClusterPoolError(
                 f"Cannot read cluster pool {pool!r}: {exc.reason}"
             ) from exc
@@ -317,6 +307,26 @@ class KueueClient:
             return False
 
     @staticmethod
+    def _pool_affinity(members: list[str]) -> dict:
+        return {
+            "nodeAffinity": {
+                "requiredDuringSchedulingIgnoredDuringExecution": {
+                    "nodeSelectorTerms": [
+                        {
+                            "matchExpressions": [
+                                {
+                                    "key": CLUSTER_LABEL,
+                                    "operator": "In",
+                                    "values": members,
+                                }
+                            ]
+                        }
+                    ]
+                }
+            }
+        }
+
+    @staticmethod
     def is_admitted(workload: dict) -> bool:
         conditions = workload.get("status", {}).get("conditions", [])
         return any(
@@ -342,9 +352,11 @@ class KueueClient:
             return None
         flavors = assignments[0].get("flavors", {})
         if not pooled:
-            return next(iter(flavors.values()), None)
+            return flavors.get(CLUSTER_SLOT_RESOURCE) or next(
+                iter(flavors.values()), None
+            )
         cluster = flavors.get(CLUSTER_SLOT_RESOURCE)
-        if len(assignments) != 1 or not cluster or len(set(flavors.values())) != 1:
+        if len(assignments) != 1 or not cluster:
             return None
 
         # The Workload stores the membership used at submission. Check it
@@ -352,6 +364,18 @@ class KueueClient:
         # the common cluster label and thus ignored the affinity.
         try:
             pod = workload["spec"]["podSets"][0]["template"]["spec"]
+            requested_resources = {
+                resource
+                for container in pod.get("containers", [])
+                for resource in container.get("resources", {}).get("requests", {})
+            }
+            # Kueue can account for resources such as pods on a separate flavor.
+            if any(
+                flavors.get(resource) != cluster
+                for resource in flavors.keys() | requested_resources
+                if resource.startswith(settings.gpu_resource_prefix)
+            ):
+                return None
             affinity = pod["affinity"]["nodeAffinity"]
             terms = affinity["requiredDuringSchedulingIgnoredDuringExecution"][
                 "nodeSelectorTerms"

@@ -12,7 +12,7 @@ import logging
 from kubernetes import client
 
 from fournos.core.constants import Phase
-from fournos.core.kueue import ClusterPoolError
+from fournos.core.kueue import ClusterPoolError, is_retryable_api_error
 from fournos.core.labels import job_annotations, job_labels
 from fournos.core.resolve import ResolveClient
 from fournos.core.tekton import ANNOTATION_RESOLVE_IMAGE
@@ -41,6 +41,20 @@ def _resolve_failed(patch, conditions, name, message, *, reason, cond_message=No
         cond_message or message,
     )
     logger.error("Job %s: %s", name, message)
+
+
+def _retry_pool_resolution(
+    spec, conditions, patch, exc: client.exceptions.ApiException
+) -> bool:
+    """Keep a pool job in Resolving for the next reconcile."""
+    if not spec.get("clusterPool") or not is_retryable_api_error(exc):
+        return False
+    message = "Waiting for the Kueue API. Fournos will retry."
+    patch.status["message"] = message
+    set_condition(
+        patch, conditions, COND_RESOLVED, "False", "KueueUnavailable", message
+    )
+    return True
 
 
 # ---------------------------------------------------------------------------
@@ -169,8 +183,8 @@ def _resolve_hardware(
     Returns:
         (gpu_type, gpu_count): On success.  ``gpu_type`` is ``None``
             and ``gpu_count`` is ``0`` for exclusive-only jobs.
-        (None, None): Validation failed; the patch has already been set
-            to ``Failed`` with a descriptive message.
+        (None, None): Resolution has stopped for this reconcile. The job status
+            describes the validation failure or temporary Kueue error.
     """
     hardware = spec.get("hardware") or {}
     gpu_type = hardware.get("gpuType")
@@ -211,6 +225,8 @@ def _resolve_hardware(
     try:
         known_gpu_types = ctx.kueue.list_gpu_types()
     except client.exceptions.ApiException as exc:
+        if _retry_pool_resolution(spec, conditions, patch, exc):
+            return None, None
         _resolve_failed(
             patch,
             conditions,
@@ -333,6 +349,8 @@ def _create_workload_and_transition(
         )
         return
     except client.exceptions.ApiException as exc:
+        if _retry_pool_resolution(spec, conditions, patch, exc):
+            return
         _resolve_failed(
             patch,
             conditions,
