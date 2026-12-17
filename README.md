@@ -108,8 +108,10 @@ populates `spec.hardware` (if not already set) and `spec.secretRefs` directly
 on the FournosJob. Since `exclusive` defaults to `true`, a job with
 `spec.cluster` locks that cluster, while a job with `spec.clusterPool` locks the one
 pool member selected by Kueue — including jobs that also specify
-`spec.hardware`. Set `exclusive: false` for shared access. Jobs without either
-target must set `exclusive: false`.
+`spec.hardware`. Set `exclusive: false` for shared access. Jobs that request GPUs
+through Kueue must set `spec.cluster` or `spec.clusterPool`, including when the
+execution engine supplies `spec.hardware`. Shared jobs that request only
+cluster slots can omit both placement fields.
 
 ### Status
 

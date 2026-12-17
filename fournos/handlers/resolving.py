@@ -163,6 +163,7 @@ def _resolve_hardware(
     validated against Kueue unless this is an exclusive cluster-lock
     job with no hardware requirements.
 
+    A GPU job admitted through Kueue must name a cluster or cluster pool.
     Jobs without GPU hardware need only cluster-slot resources when queued.
 
     Returns:
@@ -196,6 +197,16 @@ def _resolve_hardware(
             name,
         )
         return None, 0
+
+    if not (spec.get("clusterless") or spec.get("cluster") or spec.get("clusterPool")):
+        _resolve_failed(
+            patch,
+            conditions,
+            name,
+            "Jobs requesting GPUs through Kueue must set spec.cluster or spec.clusterPool",
+            reason="MissingClusterTarget",
+        )
+        return None, None
 
     try:
         known_gpu_types = ctx.kueue.list_gpu_types()

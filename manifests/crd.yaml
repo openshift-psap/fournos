@@ -93,6 +93,10 @@ spec:
                     cluster.
                 hardware:
                   type: object
+                  description: >-
+                    GPU requirements for the job. Jobs that request GPUs through
+                    Kueue must set cluster or clusterPool, including when the
+                    execution engine supplies the hardware requirements.
                   required:
                     - gpuType
                     - gpuCount

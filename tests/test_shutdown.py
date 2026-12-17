@@ -41,6 +41,7 @@ def test_stop_pending_job(k8s):
         k8s,
         "test-stop-pending",
         {
+            "cluster": "cluster-1",
             "exclusive": False,
             "hardware": {"gpuType": "a100", "gpuCount": 100},
             "executionEngine": {

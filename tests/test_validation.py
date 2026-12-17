@@ -57,6 +57,7 @@ def test_admitted_without_flavor(k8s):
         k8s,
         "test-no-flavor",
         {
+            "cluster": "cluster-1",
             "exclusive": False,
             "hardware": {"gpuType": "a100", "gpuCount": 999},
             "executionEngine": {

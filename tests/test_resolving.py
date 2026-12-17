@@ -98,6 +98,7 @@ def test_happy_path_without_hardware(k8s):
         k8s,
         "test-resolve-nohw",
         {
+            "clusterPool": "a100-test-pool",
             "exclusive": False,
             "executionEngine": {
                 "forge": {
@@ -263,6 +264,7 @@ def test_unknown_gpu_type(k8s):
         k8s,
         "test-bad-gpu",
         {
+            "cluster": "cluster-1",
             "exclusive": False,
             "hardware": {"gpuType": "acbd1234", "gpuCount": 2},
             "executionEngine": {

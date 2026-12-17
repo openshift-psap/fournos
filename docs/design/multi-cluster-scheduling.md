@@ -38,6 +38,9 @@ Where:
 
 Standard Kubernetes schedulers evaluate resource demand declared in static container specifications. In inference benchmarking, required accelerator counts depend dynamically on model weights, quantization format, and tensor parallelism.
 
+Jobs that request GPUs through Kueue must name a cluster or cluster pool.
+Fournos checks the placement after the execution engine resolves hardware requirements.
+
 Prior to queueing, Fournos executes a deterministic demand mapping:
 
 $$\text{Resolve}(j) \mapsto \langle g, r_{j,g}, s_j \rangle$$
