@@ -83,9 +83,9 @@ $$s_j + \sum_{k \in A_c(t)} s_k \le S_c(t) \le 100$$
 A cluster pool $P_p$ consists of clusters whose Kueue ResourceFlavors carry
 the `fournos.dev/cluster-pool: <pool>` metadata label. Members may advertise
 different accelerator resources. For a job submitted with `spec.clusterPool`,
-Fournos constrains the Workload to members in the active ClusterQueue that
-expose the requested resource types. A job without a GPU request needs only
-cluster slots.
+Fournos constrains the Workload to the labeled members. Kueue considers those
+members in the active ClusterQueue and checks the requested resources at
+admission. A job without a GPU request needs only cluster slots.
 
 Kueue admits a pool workload atomically to one eligible member $c^* \in P_p$
 with enough available quota. GPU and slot resources are in the same resource

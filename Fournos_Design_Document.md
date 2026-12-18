@@ -122,7 +122,7 @@ For jobs scheduled through Kueue, the Workload carries the placement and resourc
 | `cluster` (default: exclusive)                       | `fournos.dev/cluster: cluster-1`               | Locks the cluster (100 cluster-slots). Hardware optional — GPU request included only if set. |
 | `cluster` + `hardware` (default: exclusive)          | `fournos.dev/cluster: cluster-1` + GPU request | Locks the cluster (100 cluster-slots) and requests specific GPUs.       |
 | `exclusive: false` + `cluster` + `hardware`          | `fournos.dev/cluster: cluster-1` + GPU request | Shared access (1 cluster-slot) with specific hardware on a specific cluster. |
-| `clusterPool` + `hardware`                           | Node affinity for eligible pool members        | Kueue fits the complete GPU request on one member of the named pool. |
+| `clusterPool` + `hardware`                           | Node affinity for labeled pool members         | Kueue fits the complete GPU request on one member of the named pool. |
 | `clusterless: true` (no cluster)                     | *(none)*                                       | Bypasses Kueue entirely. Runs on hub cluster without target cluster access. |
 
 
