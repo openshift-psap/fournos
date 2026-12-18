@@ -21,21 +21,30 @@ def _clean_around_test():
 
 
 class FakeK8sClient:
-    def __init__(self, queues=None, flavors=None):
-        self.queues = queues or []
+    def __init__(self, queue=None, flavors=None):
+        self.queue = queue
         self.flavors = flavors or []
         self.body = None
 
     def get_namespaced_custom_object(self, *, plural, **kwargs):
         assert kwargs["namespace"] == settings.workload_namespace
+        if plural == "localqueues":
+            assert kwargs["name"] == settings.kueue_local_queue_name
+            assert self.queue is not None
+            return {"spec": {"clusterQueue": self.queue["metadata"]["name"]}}
         assert plural == "workloads"
         if self.body is None or self.body["metadata"]["name"] != kwargs["name"]:
             raise ApiException(status=404)
         return self.body
 
+    def get_cluster_custom_object(self, *, plural, **kwargs):
+        assert plural == "clusterqueues"
+        assert (
+            self.queue is not None and kwargs["name"] == self.queue["metadata"]["name"]
+        )
+        return self.queue
+
     def list_cluster_custom_object(self, *, plural, **kwargs):
-        if plural == "clusterqueues":
-            return {"items": self.queues}
         if plural == "resourceflavors":
             key, _, value = kwargs["label_selector"].partition("=")
             assert key == "fournos.dev/cluster-pool"
@@ -92,25 +101,46 @@ def test_pool_member_requires_matching_cluster_label() -> None:
 def pool_kueue() -> KueueClient:
     return KueueClient(
         FakeK8sClient(
-            queues=[
-                {
-                    "metadata": {"name": "fournos-queue"},
-                    "spec": {
-                        "resourceGroups": [
-                            {
-                                "coveredResources": [
-                                    "fournos/gpu-h200",
-                                    "fournos/cluster-slot",
-                                ],
-                            }
-                        ]
-                    },
-                }
-            ],
+            queue={
+                "metadata": {"name": "pool-queue"},
+                "spec": {
+                    "resourceGroups": [
+                        {
+                            "coveredResources": [
+                                "fournos/gpu-h200",
+                                "fournos/cluster-slot",
+                            ],
+                            "flavors": [
+                                {
+                                    "name": name,
+                                    "resources": [
+                                        {
+                                            "name": "fournos/gpu-h200",
+                                            "nominalQuota": gpus,
+                                        },
+                                        {
+                                            "name": "fournos/cluster-slot",
+                                            "nominalQuota": slots,
+                                        },
+                                    ],
+                                }
+                                for name, gpus, slots in [
+                                    ("hera", "4", 0),
+                                    ("zeus", 0, 100),
+                                    ("outside", 8, 100),
+                                    ("a100", "0m", 100),
+                                ]
+                            ],
+                        }
+                    ]
+                },
+            },
             flavors=[
                 _resource_flavor("hera", "rhaiis-cpt-pool"),
                 _resource_flavor("zeus", "rhaiis-cpt-pool"),
                 _resource_flavor("outside", "other-pool"),
+                _resource_flavor("a100", "a100-only"),
+                _resource_flavor("unlisted", "a100-only"),
             ],
         )
     )
@@ -150,6 +180,7 @@ def test_cluster_pool_keeps_full_gpu_request_on_one_podset(pool_kueue) -> None:
 
 
 def test_exclusive_cluster_pool_can_request_slots_only(pool_kueue) -> None:
+    pool_kueue._k8s.queue = None
     workload = pool_kueue.create_workload(
         name="pool-job", cluster_pool="rhaiis-cpt-pool", exclusive=True
     )
@@ -290,6 +321,25 @@ def test_pool_with_no_labeled_flavors_fails_in_job_status(
     assert pool_kueue.get_workload_or_none("pool-job") is None
 
 
+def test_pool_without_configured_gpu_type_fails_before_workload_creation(
+    pool_kueue, monkeypatch
+) -> None:
+    monkeypatch.setattr(ctx, "kueue", pool_kueue)
+    patch = SimpleNamespace(status={})
+    spec = {"exclusive": False, "clusterPool": "a100-only"}
+    body = {"metadata": {"name": "pool-job", "uid": "job-uid"}}
+
+    _create_workload_and_transition(spec, "pool-job", [], patch, body, "h200", 1)
+
+    assert patch.status["phase"] == "Failed"
+    assert patch.status["conditions"][0]["reason"] == "InvalidClusterPool"
+    assert patch.status["message"] == (
+        "Cluster pool 'a100-only' has no member configured for GPU type 'h200' "
+        "in ClusterQueue 'pool-queue'"
+    )
+    assert pool_kueue.get_workload_or_none("pool-job") is None
+
+
 @pytest.mark.parametrize("resource", ["fournos/gpu-h200", "fournos/cluster-slot"])
 def test_known_pool_with_insufficient_quota_shows_kueue_pending_reason(
     pool_kueue, monkeypatch, resource
@@ -317,22 +367,24 @@ def test_known_pool_with_insufficient_quota_shows_kueue_pending_reason(
 
 
 @pytest.mark.parametrize(
-    ("resource", "status_code"),
+    ("method", "resource", "status_code"),
     [
-        ("resourceflavors", 503),
-        ("clusterqueues", 503),
-        ("resourceflavors", 403),
+        ("list_cluster_custom_object", "resourceflavors", 503),
+        ("get_namespaced_custom_object", "localqueues", 503),
+        ("get_cluster_custom_object", "clusterqueues", 503),
+        ("list_cluster_custom_object", "resourceflavors", 403),
+        ("get_namespaced_custom_object", "localqueues", 403),
     ],
 )
 def test_pool_resolution_retries_temporary_api_errors(
-    pool_kueue, monkeypatch, resource, status_code
+    pool_kueue, monkeypatch, method, resource, status_code
 ) -> None:
     monkeypatch.setattr(ctx, "kueue", pool_kueue)
     resolve_job = {"status": {"conditions": [{"type": "Complete", "status": "True"}]}}
     monkeypatch.setattr(
         ctx, "resolve", Mock(get_job_or_none=Mock(return_value=resolve_job))
     )
-    original = pool_kueue._k8s.list_cluster_custom_object
+    original = getattr(pool_kueue._k8s, method)
 
     def unavailable(**kwargs):
         if kwargs["plural"] == resource:
@@ -348,7 +400,7 @@ def test_pool_resolution_retries_temporary_api_errors(
     status = {"phase": "Resolving"}
     first = SimpleNamespace(status={})
     with monkeypatch.context() as temporary:
-        temporary.setattr(pool_kueue._k8s, "list_cluster_custom_object", unavailable)
+        temporary.setattr(pool_kueue._k8s, method, unavailable)
         reconcile_resolving(spec, "pool-job", status, first, body)
 
     assert pool_kueue.get_workload_or_none("pool-job") is None

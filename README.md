@@ -377,10 +377,11 @@ oc label resourceflavor hera zeus fournos.dev/cluster-pool=rhaiis-cpt-pool --ove
 Make sure both flavors are in the ClusterQueue referenced by the test
 namespace's LocalQueue. Keep GPU resources and `fournos/cluster-slot` in the
 same resource group, with separate quotas for each cluster. Fournos records
-the labeled members in each new Workload. Kueue checks eligibility in the
-ClusterQueue and available quota at admission. A known pool with insufficient
-quota leaves the job pending. A pool with no labeled members fails resolution.
-Membership changes apply to newly created Workloads.
+the labeled members in each new Workload. A pool-only GPU job fails resolution
+if no member has positive configured quota for that GPU type in the
+ClusterQueue. A pool with no labeled members also fails resolution. Kueue checks
+available quota at admission, so a compatible job stays pending while its GPU
+or slot quota is unavailable. Membership changes apply to newly created Workloads.
 
 For an 8-GPU test, set:
 

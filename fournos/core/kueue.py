@@ -3,6 +3,7 @@ from __future__ import annotations
 import logging
 
 from kubernetes import client
+from kubernetes.utils.quantity import parse_quantity
 
 from fournos.core.constants import (
     CLUSTER_SLOT_RESOURCE,
@@ -18,6 +19,7 @@ KUEUE_GROUP = "kueue.x-k8s.io"
 KUEUE_VERSION = "v1beta2"
 KUEUE_WORKLOAD_PLURAL = "workloads"
 KUEUE_WORKLOAD_PRIORITY_CLASS_PLURAL = "workloadpriorityclasses"
+KUEUE_LOCAL_QUEUE_PLURAL = "localqueues"
 KUEUE_RESOURCE_FLAVOR_PLURAL = "resourceflavors"
 KUEUE_CLUSTER_QUEUE_PLURAL = "clusterqueues"
 CLUSTER_LABEL = "fournos.dev/cluster"
@@ -107,6 +109,8 @@ class KueueClient:
                 raise ClusterPoolError(
                     f"Cluster pool {cluster_pool!r} has no labeled ResourceFlavors"
                 )
+            if gpu_type and gpu_count:
+                self._validate_pool_gpu_type(cluster_pool, members, gpu_type)
             pod_spec["affinity"] = self._pool_affinity(members)
 
         metadata: dict = {
@@ -224,8 +228,28 @@ class KueueClient:
                         gpu_types.add(resource[len(prefix) :])
         return gpu_types
 
+    def _get_cluster_queue(self, local_queue_name: str) -> dict:
+        local_queue = self._k8s.get_namespaced_custom_object(
+            group=KUEUE_GROUP,
+            version=KUEUE_VERSION,
+            namespace=settings.workload_namespace,
+            plural=KUEUE_LOCAL_QUEUE_PLURAL,
+            name=local_queue_name,
+        )
+        queue_name = local_queue.get("spec", {}).get("clusterQueue")
+        if not queue_name:
+            raise ClusterPoolError(
+                f"LocalQueue {local_queue_name!r} has no ClusterQueue"
+            )
+        return self._k8s.get_cluster_custom_object(
+            group=KUEUE_GROUP,
+            version=KUEUE_VERSION,
+            plural=KUEUE_CLUSTER_QUEUE_PLURAL,
+            name=queue_name,
+        )
+
     def list_cluster_pool_members(self, pool: str) -> list[str]:
-        """List labeled pool members. Kueue checks flavor eligibility and quota."""
+        """List labeled pool members without filtering by quota."""
         try:
             resource_flavors = self._k8s.list_cluster_custom_object(
                 group=KUEUE_GROUP,
@@ -249,6 +273,37 @@ class KueueClient:
                 )
             members.append(name)
         return sorted(members)
+
+    def _validate_pool_gpu_type(
+        self, pool: str, members: list[str], gpu_type: str
+    ) -> None:
+        """Require configured GPU quota on at least one pool member."""
+        local_queue_name = settings.kueue_local_queue_name
+        try:
+            queue = self._get_cluster_queue(local_queue_name)
+        except client.exceptions.ApiException as exc:
+            if is_retryable_api_error(exc):
+                raise
+            raise ClusterPoolError(
+                f"Cannot read GPU quota for cluster pool {pool!r}: {exc.reason}"
+            ) from exc
+
+        resource_name = self._gpu_resource_name(gpu_type)
+        for group in queue.get("spec", {}).get("resourceGroups", []):
+            if resource_name not in group.get("coveredResources", []):
+                continue
+            for flavor in group.get("flavors", []):
+                if flavor["name"] in members and any(
+                    quota["name"] == resource_name
+                    and parse_quantity(quota["nominalQuota"]) > 0
+                    for quota in flavor.get("resources", [])
+                ):
+                    return
+
+        raise ClusterPoolError(
+            f"Cluster pool {pool!r} has no member configured for GPU type "
+            f"{gpu_type!r} in ClusterQueue {queue['metadata']['name']!r}"
+        )
 
     @staticmethod
     def _pool_affinity(members: list[str]) -> dict:

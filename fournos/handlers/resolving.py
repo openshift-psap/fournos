@@ -173,9 +173,9 @@ def _resolve_hardware(
 ) -> tuple[str | None, int | None]:
     """Determine and validate GPU requirements from the FournosJob spec.
 
-    The resolve Job populates ``spec.hardware`` when absent.  The GPU type is
-    validated against Kueue unless this is an exclusive cluster-lock
-    job with no hardware requirements.
+    The resolve Job populates ``spec.hardware`` when absent. Pool-only GPU jobs
+    have their GPU type checked against pool quota before Workload creation.
+    Other GPU jobs are checked against the GPU types known to Kueue here.
 
     A GPU job admitted through Kueue must name a cluster or cluster pool.
     Jobs without GPU hardware need only cluster-slot resources when queued.
@@ -221,6 +221,9 @@ def _resolve_hardware(
             reason="MissingClusterTarget",
         )
         return None, None
+
+    if spec.get("clusterPool") and not spec.get("cluster"):
+        return gpu_type, gpu_count
 
     try:
         known_gpu_types = ctx.kueue.list_gpu_types()
