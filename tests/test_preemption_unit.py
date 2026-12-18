@@ -6,7 +6,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from fournos.core.constants import Phase
+from fournos.core.constants import ANNOTATION_ORIGINAL_OWNER, LABEL_OWNER, Phase
 from fournos.core.kueue import KueueClient
 from fournos.core.tekton import (
     ANNOTATION_PREEMPTION_CLEANUP_PROJECT,
@@ -251,17 +251,31 @@ def test_running_eviction_cancels_gracefully_and_keeps_quota(clients) -> None:
     assert kueue.deleted == []
 
 
-def test_eviction_observed_after_pipeline_success_finishes_normally(clients) -> None:
+@pytest.mark.parametrize(
+    "status",
+    [
+        pytest.param({"phase": Phase.ADMITTED}, id="running-status-not-saved"),
+        pytest.param({"phase": Phase.RUNNING, "pipelineRun": NAME}, id="running"),
+        pytest.param(
+            {"phase": Phase.STOPPING, "pipelineRun": NAME, "stopReason": "Preempted"},
+            id="eviction-already-recorded",
+        ),
+    ],
+)
+def test_eviction_observed_after_pipeline_success_finishes_normally(
+    clients, status
+) -> None:
     kueue, tekton = clients
     tekton.pipeline_run = _pipeline_run(completed=True, cleanup_annotation=False)
     tekton.pipeline_run["status"]["conditions"][0].update(
         status="True", reason="Succeeded", message="Tasks completed"
     )
 
-    result = _reconcile({"phase": Phase.RUNNING, "pipelineRun": NAME, "conditions": []})
+    result = _reconcile({**status, "conditions": []})
 
     assert result["phase"] == Phase.SUCCEEDED
-    assert "stopReason" not in result
+    assert result["pipelineRun"] == NAME
+    assert result.get("stopReason") is None
     assert tekton.cancelled == []
     assert kueue.deleted == [NAME]
 
@@ -456,12 +470,16 @@ def test_pipeline_run_snapshots_its_cleanup_task_contract() -> None:
         resolved_secrets=[],
         cluster="cluster-1",
         engine_project=CLEANUP_PROJECT,
+        labels={LABEL_OWNER: "team_ml"},
+        annotations={ANNOTATION_ORIGINAL_OWNER: "team/ml"},
     )
 
     assert api.created_body is not None
     annotations = api.created_body["metadata"]["annotations"]
     assert annotations[ANNOTATION_PREEMPTION_CLEANUP_TASK] == CLEANUP_TASK
     assert annotations[ANNOTATION_PREEMPTION_CLEANUP_PROJECT] == CLEANUP_PROJECT
+    assert annotations[ANNOTATION_ORIGINAL_OWNER] == "team/ml"
+    assert api.created_body["metadata"]["labels"][LABEL_OWNER] == "team_ml"
     assert (
         api.created_body["spec"]["taskRunTemplate"]["serviceAccountName"]
         == PREEMPTION_CLEANUP_SERVICE_ACCOUNT

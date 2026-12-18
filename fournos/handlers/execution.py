@@ -48,11 +48,7 @@ def handle_eviction(name, status, patch, eviction):
     if pr is not None:
         pr_status, pr_message = TektonClient.extract_status(pr)
         complete = bool(pr.get("status", {}).get("completionTime"))
-        if (
-            status.get("phase") == Phase.RUNNING
-            and complete
-            and pr_status == "succeeded"
-        ):
+        if complete and pr_status == "succeeded":
             _finish_success(name, conditions, patch, pr_message)
             return
         patch.status["pipelineRun"] = name
@@ -205,6 +201,12 @@ def reconcile_stopping(name, status, patch):
         return
 
     if evicted:
+        if pr_status == "succeeded":
+            patch.status["stopReason"] = None
+            _finish_success(
+                name, list(status.get("conditions") or []), patch, pr_message
+            )
+            return
         try:
             cleanup_verified, detail = _preemption_cleanup_verified(pr)
         except client.exceptions.ApiException as exc:
@@ -468,6 +470,7 @@ def reconcile_admitted(spec, name, namespace, status, patch, body):
 
 def _finish_success(name, conditions, patch, pr_message):
     """Record a successful PipelineRun and release its quota."""
+    patch.status["pipelineRun"] = name
     set_terminal_phase(patch, Phase.SUCCEEDED, "Pipeline completed successfully")
     set_condition(
         patch,

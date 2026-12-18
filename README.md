@@ -485,10 +485,12 @@ graceful stop path (`CancelledRunFinally`) to stop the PipelineRun and run
 `finally`. It keeps the Workload reservation while the PipelineRun stops,
 then marks the FournosJob `Stopped` with `status.stopReason=Preempted`
 (or `Evicted` for other Kueue eviction reasons). The interrupted job is not
-requeued or resumed.
+requeued or resumed. If the PipelineRun has already finished successfully
+when Fournos reconciles the eviction, the job becomes `Succeeded` and
+Fournos releases its reservation.
 
-For an evicted job with a PipelineRun, Fournos releases quota once the run is
-terminal and its designated cleanup `finally` TaskRun succeeds with
+For a PipelineRun interrupted by eviction, Fournos releases quota once the
+run is terminal and its designated cleanup `finally` TaskRun succeeds with
 `preemption-cleanup-verified=true`. A Pipeline opts in by declaring
 `fournos.dev/preemption-cleanup-task` (the `finally` task name) and
 `fournos.dev/preemption-cleanup-project` (the eligible Forge project). Fournos
