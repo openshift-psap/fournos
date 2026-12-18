@@ -48,8 +48,8 @@ Jobs are submitted as `FournosJob` custom resources ([manifests/crd.yaml](manife
 | ---------------------------- | ------------ | ------------------------------------------------------------------------------------------------ |
 | `spec.executionEngine`                       | yes          | Execution engine configuration. The single top-level key is the engine name (e.g. `forge`); its value is opaque engine-specific config passed through as-is. |
 | `spec.env`                   | no           | Environment variables available to the execution engine (read from the FournosJob spec via K8s API) |
-| `spec.cluster`               |              | Pin to a specific cluster (Kueue ResourceFlavor). Since `exclusive` defaults to `true`, this also locks the cluster — set `exclusive: false` for shared access. |
-| `spec.clusterPool`           |              | Select a named pool of eligible clusters. |
+| `spec.cluster`               |              | Pin to a specific cluster or name the primary when `spec.clusterPool` is also set. |
+| `spec.clusterPool`           |              | Select a named pool of eligible clusters. With `spec.cluster`, this pool supplies fallback targets. |
 | `spec.hardware.gpuType`      |              | Short GPU model name (e.g. `a100`, `h200`). The operator adds the resource prefix automatically. |
 | `spec.hardware.gpuCount`     | with gpuType | Number of GPUs (minimum 1)                                                                       |
 | `spec.owner`                 | no           | Team or individual that owns this job                                                            |
@@ -123,6 +123,7 @@ For jobs scheduled through Kueue, the Workload carries the placement and resourc
 | `cluster` + `hardware` (default: exclusive)          | `fournos.dev/cluster: cluster-1` + GPU request | Locks the cluster (100 cluster-slots) and requests specific GPUs.       |
 | `exclusive: false` + `cluster` + `hardware`          | `fournos.dev/cluster: cluster-1` + GPU request | Shared access (1 cluster-slot) with specific hardware on a specific cluster. |
 | `clusterPool` + `hardware`                           | Node affinity for labeled pool members         | Kueue fits the complete GPU request on one member of the named pool. |
+| `cluster` + `clusterPool`                            | Primary cluster, with pool affinity on fallback | Before quota reservation, the pool can be used when the primary's configured slot quota is set to zero. |
 | `clusterless: true` (no cluster)                     | *(none)*                                       | Bypasses Kueue entirely. Runs on hub cluster without target cluster access. |
 
 

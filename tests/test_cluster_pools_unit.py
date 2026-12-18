@@ -256,6 +256,19 @@ def test_pooled_admission_locks_only_one_member(
         assert released == ["pool-job"]
 
 
+def test_primary_and_pool_start_pinned_to_the_primary(pool_kueue) -> None:
+    workload = pool_kueue.create_workload(
+        name="pool-job",
+        gpu_type="h200",
+        gpu_count=8,
+        cluster="hera",
+        cluster_pool="rhaiis-cpt-pool",
+    )
+    pod_spec = workload["spec"]["podSets"][0]["template"]["spec"]
+    assert pod_spec["nodeSelector"] == {"fournos.dev/cluster": "hera"}
+    assert "affinity" not in pod_spec
+
+
 def test_pinned_admission_uses_the_cluster_slot_flavor() -> None:
     workload = {
         "status": {
@@ -268,21 +281,6 @@ def test_pinned_admission_uses_the_cluster_slot_flavor() -> None:
     }
 
     assert KueueClient.get_assigned_flavor(workload) == "hera"
-
-
-def test_cluster_pool_and_specific_cluster_are_mutually_exclusive() -> None:
-    api = FakeK8sClient()
-
-    with pytest.raises(ValueError, match="mutually exclusive"):
-        KueueClient(api).create_workload(
-            name="pool-job",
-            gpu_type="h200",
-            gpu_count=8,
-            cluster="cluster-a",
-            cluster_pool="h200-pool",
-        )
-
-    assert api.body is None
 
 
 def test_exclusive_cluster_pool_job_enters_resolving_without_pinning_a_cluster(
@@ -466,6 +464,46 @@ def test_pool_retry_adopts_workload_created_by_another_reconcile(
 
     assert patch.status["phase"] == "Pending"
     assert existing.call_args_list == [call("pool-job", "job-uid")] * 2
+
+
+@pytest.mark.parametrize(
+    ("existing_owner", "deleting", "phase"),
+    [
+        ("job-uid", False, "Pending"),
+        ("previous-job-uid", False, "Failed"),
+        ("previous-job-uid", True, None),
+    ],
+)
+def test_primary_and_pool_check_workload_owner_after_create_conflict(
+    pool_kueue, monkeypatch, existing_owner, deleting, phase
+) -> None:
+    monkeypatch.setattr(ctx, "kueue", pool_kueue)
+    spec = {
+        "cluster": "hera",
+        "clusterPool": "rhaiis-cpt-pool",
+        "exclusive": False,
+    }
+    previous = {"metadata": {"name": "pool-job", "uid": existing_owner}}
+    _create_workload_and_transition(
+        spec, "pool-job", [], SimpleNamespace(status={}), previous, "h200", 1
+    )
+    original = pool_kueue.get_workload("pool-job")
+    if deleting:
+        original["metadata"]["deletionTimestamp"] = "2025-01-01T00:00:00Z"
+    create = Mock(side_effect=ApiException(status=409))
+    monkeypatch.setattr(pool_kueue, "create_workload", create)
+    body = {"metadata": {"name": "pool-job", "uid": "job-uid"}}
+    patch = SimpleNamespace(status={})
+
+    _create_workload_and_transition(spec, "pool-job", [], patch, body, "h200", 1)
+
+    create.assert_called_once()
+    assert pool_kueue.get_workload("pool-job") is original
+    assert patch.status.get("phase") == phase
+    if phase == "Failed":
+        assert "different owner" in patch.status["message"]
+    if deleting:
+        assert not patch.status
 
 
 def test_sample_cluster_queue_keeps_gpu_and_slot_quotas_per_flavor() -> None:
