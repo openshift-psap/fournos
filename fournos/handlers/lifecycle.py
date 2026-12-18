@@ -424,6 +424,12 @@ def _pending_status(
     if not wl_message:
         return "Waiting for Kueue admission", "Workload pending admission"
 
+    if cluster_pool:
+        return (
+            f"Waiting for admission in cluster pool {cluster_pool}. {wl_message}",
+            "Workload pending admission in cluster pool",
+        )
+
     is_slot_issue = CLUSTER_SLOT_RESOURCE in wl_message
 
     if is_slot_issue and exclusive and cluster:
@@ -451,18 +457,11 @@ def _pending_status(
             )
     elif is_slot_issue:
         user_msg = (
-            f"All eligible clusters in cluster pool {cluster_pool} are unavailable, "
-            "waiting for availability"
-            if cluster_pool
-            else "All eligible clusters are exclusively locked, waiting for availability"
+            "All eligible clusters are exclusively locked, waiting for availability"
         )
         log_msg = "hardware-only job blocked by exclusive locks (slot contention)"
     else:
-        user_msg = (
-            f"Waiting for admission in cluster pool {cluster_pool}: {wl_message}"
-            if cluster_pool
-            else f"Waiting for admission: {wl_message}"
-        )
+        user_msg = f"Waiting for admission: {wl_message}"
         log_msg = "Workload pending admission"
 
     return user_msg, log_msg

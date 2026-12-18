@@ -290,8 +290,9 @@ def test_pool_with_no_labeled_flavors_fails_in_job_status(
     assert pool_kueue.get_workload_or_none("pool-job") is None
 
 
+@pytest.mark.parametrize("resource", ["fournos/gpu-h200", "fournos/cluster-slot"])
 def test_known_pool_with_insufficient_quota_shows_kueue_pending_reason(
-    pool_kueue, monkeypatch
+    pool_kueue, monkeypatch, resource
 ) -> None:
     monkeypatch.setattr(ctx, "kueue", pool_kueue)
     spec = {"exclusive": False, "clusterPool": "rhaiis-cpt-pool"}
@@ -302,7 +303,7 @@ def test_known_pool_with_insufficient_quota_shows_kueue_pending_reason(
 
     assert created.status["phase"] == "Pending"
     workload = pool_kueue.get_workload("pool-job")
-    message = "insufficient quota for fournos/gpu-h200"
+    message = f"insufficient quota for {resource}"
     workload["status"] = {
         "conditions": [
             {"type": "QuotaReserved", "reason": "Pending", "message": message}
