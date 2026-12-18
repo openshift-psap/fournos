@@ -470,14 +470,30 @@ def _pending_status(
 
 
 def reconcile_pending(spec, name, status, patch, body):
-    wl = ctx.kueue.get_workload_or_none(name)
-    if wl is None:
-        logger.info("Job %s: Workload not yet visible", name)
-        return
-
     conditions = list(status.get("conditions") or [])
     cluster = spec.get("cluster")
     cluster_pool = spec.get("clusterPool")
+    try:
+        if cluster and cluster_pool:
+            wl = ctx.kueue.get_owned_workload_or_none(name, body["metadata"]["uid"])
+        else:
+            wl = ctx.kueue.get_workload_or_none(name)
+    except ClusterPoolError as exc:
+        message = str(exc)
+        set_terminal_phase(patch, Phase.FAILED, message)
+        set_condition(
+            patch,
+            conditions,
+            COND_WORKLOAD_ADMITTED,
+            "False",
+            "WorkloadOwnerMismatch",
+            message,
+        )
+        return
+
+    if wl is None:
+        logger.info("Job %s: Workload not yet visible", name)
+        return
 
     if not KueueClient.is_admitted(wl):
         wl_reason, wl_message = KueueClient.get_pending_message(wl)

@@ -14,6 +14,7 @@ from fournos.core.kueue import (
     KueueClient,
 )
 from fournos.handlers.lifecycle import reconcile_pending
+from fournos.handlers.status import owner_ref
 from fournos.state import ctx
 from tests.conftest import create_job
 
@@ -103,7 +104,7 @@ def test_busy_primary_waits_and_zero_quota_enables_pool_fallback(k8s, monkeypatc
 
     def reconcile():
         patch = SimpleNamespace(status={}, meta={})
-        reconcile_pending(spec, name, {}, patch, {})
+        reconcile_pending(spec, name, {}, patch, job)
         return patch.status
 
     previous_quota = primary_slot_quota()
@@ -120,6 +121,7 @@ def test_busy_primary_waits_and_zero_quota_enables_pool_fallback(k8s, monkeypatc
             exclusive=False,
             cluster=primary,
             cluster_pool=pool,
+            owner_ref=owner_ref(job),
         )
         uid = workload["metadata"]["uid"]
         _wait_until(

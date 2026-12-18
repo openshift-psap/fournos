@@ -466,6 +466,46 @@ def test_pool_retry_adopts_workload_created_by_another_reconcile(
     assert existing.call_args_list == [call("pool-job", "job-uid")] * 2
 
 
+@pytest.mark.parametrize(
+    ("existing_owner", "deleting", "phase"),
+    [
+        ("job-uid", False, "Pending"),
+        ("previous-job-uid", False, "Failed"),
+        ("previous-job-uid", True, None),
+    ],
+)
+def test_primary_and_pool_check_workload_owner_after_create_conflict(
+    pool_kueue, monkeypatch, existing_owner, deleting, phase
+) -> None:
+    monkeypatch.setattr(ctx, "kueue", pool_kueue)
+    spec = {
+        "cluster": "hera",
+        "clusterPool": "rhaiis-cpt-pool",
+        "exclusive": False,
+    }
+    previous = {"metadata": {"name": "pool-job", "uid": existing_owner}}
+    _create_workload_and_transition(
+        spec, "pool-job", [], SimpleNamespace(status={}), previous, "h200", 1
+    )
+    original = pool_kueue.get_workload("pool-job")
+    if deleting:
+        original["metadata"]["deletionTimestamp"] = "2025-01-01T00:00:00Z"
+    create = Mock(side_effect=ApiException(status=409))
+    monkeypatch.setattr(pool_kueue, "create_workload", create)
+    body = {"metadata": {"name": "pool-job", "uid": "job-uid"}}
+    patch = SimpleNamespace(status={})
+
+    _create_workload_and_transition(spec, "pool-job", [], patch, body, "h200", 1)
+
+    create.assert_called_once()
+    assert pool_kueue.get_workload("pool-job") is original
+    assert patch.status.get("phase") == phase
+    if phase == "Failed":
+        assert "different owner" in patch.status["message"]
+    if deleting:
+        assert not patch.status
+
+
 def test_sample_cluster_queue_keeps_gpu_and_slot_quotas_per_flavor() -> None:
     import yaml
 

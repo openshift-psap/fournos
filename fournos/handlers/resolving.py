@@ -323,8 +323,9 @@ def _ensure_workload(spec, name, body, gpu_type, gpu_count) -> bool:
     except client.exceptions.ApiException as exc:
         if exc.status != 409:
             raise
-        if pool_only:
-            # Another reconcile may have created it after our initial read.
+        if pool:
+            # Only resume this job's own Workload. If it is being deleted,
+            # wait for the next reconcile to create a replacement.
             return ctx.kueue.get_owned_workload_or_none(name, owner["uid"]) is not None
     return True
 
