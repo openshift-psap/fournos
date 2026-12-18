@@ -229,8 +229,8 @@ def test_exclusive_blocks_cluster_pinned_job(k8s):
     assert phase == Phase.SUCCEEDED, job_status_summary(k8s, "test-blocked-pin")
 
 
-def test_exclusive_steers_hardware_only_job(k8s):
-    """Hardware-only job lands on the other cluster when one is exclusively locked."""
+def test_exclusive_steers_pooled_job(k8s):
+    """A pooled GPU job uses the other member when one is exclusively locked."""
     create_job(
         k8s,
         "test-excl-hw",
@@ -251,6 +251,7 @@ def test_exclusive_steers_hardware_only_job(k8s):
         k8s,
         "test-hw-avoid",
         {
+            "clusterPool": "a100-test-pool",
             "exclusive": False,
             "hardware": {"gpuType": "a100", "gpuCount": 2},
             "executionEngine": {
@@ -272,7 +273,7 @@ def test_exclusive_steers_hardware_only_job(k8s):
 
     job = get_job(k8s, "test-hw-avoid")
     assert job["status"]["cluster"] == "cluster-2", (
-        f"Hardware-only job should land on cluster-2 (only A100 cluster with free slots), "
+        f"Pooled job should land on cluster-2 (the member with free slots), "
         f"got {job['status'].get('cluster')!r}"
     )
 

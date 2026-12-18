@@ -1,5 +1,7 @@
 """Scheduling tests — cluster pinning, hardware requests, Kueue admission."""
 
+import pytest
+
 from fournos.core.constants import MAX_CLUSTER_SLOTS, Phase
 from tests.conftest import (
     NAMESPACE,
@@ -90,14 +92,37 @@ def test_cluster_pinned(k8s):
     )
 
 
-def test_hardware_request(k8s):
-    """Hardware request: Kueue picks a cluster with available GPU quota."""
+@pytest.mark.parametrize("gpu_type", ["h200", None], ids=["submitted", "resolved"])
+def test_gpu_request_requires_placement(k8s, gpu_type):
+    name = "test-gpu-no-placement"
+    spec = {
+        "exclusive": False,
+        "executionEngine": {
+            "forge": {"project": "testproj/llmd", "args": ["llama3", "internal-test"]}
+        },
+    }
+    if gpu_type:
+        spec["hardware"] = {"gpuType": gpu_type, "gpuCount": 2}
+    create_job(k8s, name, spec)
+
+    phase = poll_phase(k8s, name, terminal={Phase.FAILED, Phase.SUCCEEDED}, timeout=60)
+    assert phase == Phase.FAILED, job_status_summary(k8s, name)
+    job = get_job(k8s, name)
+    assert job["spec"]["hardware"]["gpuType"] == (gpu_type or "a100")
+    resolved = next(c for c in job["status"]["conditions"] if c["type"] == "Resolved")
+    assert resolved["reason"] == "MissingClusterTarget"
+    assert not workload_exists(name)
+
+
+def test_gpu_request_stays_in_named_pool(k8s):
+    """The pool selects cluster-4 even though cluster-3 also has spare H200 quota."""
     create_job(
         k8s,
-        "test-hardware",
+        "test-hardware-pool",
         {
+            "clusterPool": "h200-test-pool",
             "exclusive": False,
-            "hardware": {"gpuType": "a100", "gpuCount": 2},
+            "hardware": {"gpuType": "h200", "gpuCount": 2},
             "executionEngine": {
                 "forge": {
                     "project": "testproj/llmd",
@@ -110,17 +135,12 @@ def test_hardware_request(k8s):
 
     phase = poll_phase(
         k8s,
-        "test-hardware",
+        "test-hardware-pool",
         terminal={Phase.SUCCEEDED, Phase.FAILED},
         timeout=60,
     )
-    assert phase == Phase.SUCCEEDED, job_status_summary(k8s, "test-hardware")
-
-    job = get_job(k8s, "test-hardware")
-    cluster = job["status"].get("cluster")
-    assert cluster in ("cluster-1", "cluster-2"), (
-        f"Expected cluster-1 or cluster-2, got {cluster!r}"
-    )
+    assert phase == Phase.SUCCEEDED, job_status_summary(k8s, "test-hardware-pool")
+    assert get_job(k8s, "test-hardware-pool")["status"]["cluster"] == "cluster-4"
 
 
 def test_cluster_and_hardware(k8s):
@@ -255,11 +275,12 @@ def test_alternative_pipeline_selection(k8s):
 
 
 def test_inadmissible_stays_pending(k8s):
-    """Hardware request exceeding all cluster quotas stays Pending with admission detail."""
+    """A GPU request exceeding its target's quota stays Pending with admission detail."""
     create_job(
         k8s,
         "test-inadmissible",
         {
+            "cluster": "cluster-1",
             "exclusive": False,
             "hardware": {"gpuType": "a100", "gpuCount": 100},
             "executionEngine": {

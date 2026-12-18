@@ -6,6 +6,8 @@ apiVersion: kueue.x-k8s.io/v1beta2
 kind: ResourceFlavor
 metadata:
   name: cluster-1
+  labels:
+    fournos.dev/cluster-pool: a100-example
 spec:
   nodeLabels:
     fournos.dev/cluster: cluster-1
@@ -15,6 +17,8 @@ apiVersion: kueue.x-k8s.io/v1beta2
 kind: ResourceFlavor
 metadata:
   name: cluster-2
+  labels:
+    fournos.dev/cluster-pool: a100-example
 spec:
   nodeLabels:
     fournos.dev/cluster: cluster-2
@@ -24,6 +28,8 @@ apiVersion: kueue.x-k8s.io/v1beta2
 kind: ResourceFlavor
 metadata:
   name: cluster-3
+  labels:
+    fournos.dev/cluster-pool: h200-example
 spec:
   nodeLabels:
     fournos.dev/cluster: cluster-3
@@ -33,6 +39,8 @@ apiVersion: kueue.x-k8s.io/v1beta2
 kind: ResourceFlavor
 metadata:
   name: cluster-4
+  labels:
+    fournos.dev/cluster-pool: h200-example
 spec:
   nodeLabels:
     fournos.dev/cluster: cluster-4

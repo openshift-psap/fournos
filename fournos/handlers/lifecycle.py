@@ -96,9 +96,16 @@ def on_create(spec, name, namespace, status, patch, body):
         return
 
     cluster = spec.get("cluster")
+    cluster_pool = spec.get("clusterPool")
     exclusive = spec["exclusive"]
     lock_only = is_lock_only(spec)
     clusterless = spec.get("clusterless", False)
+
+    if cluster and cluster_pool:
+        set_terminal_phase(
+            patch, Phase.FAILED, "'cluster' and 'clusterPool' are mutually exclusive"
+        )
+        return
 
     if lock_only and not cluster:
         set_terminal_phase(
@@ -136,6 +143,10 @@ def on_create(spec, name, namespace, status, patch, body):
                 cluster,
                 "clusterless: true cannot be combined with cluster specification",
             ),
+            (
+                cluster_pool,
+                "clusterless: true cannot be combined with clusterPool specification",
+            ),
         ]:
             if cond:
                 set_terminal_phase(patch, Phase.FAILED, msg)
@@ -143,9 +154,11 @@ def on_create(spec, name, namespace, status, patch, body):
         patch.status["phase"] = Phase.RESOLVING
         patch.status["message"] = "Resolving job requirements"
         return
-    if exclusive and not cluster:
+    if exclusive and not cluster and not cluster_pool:
         set_terminal_phase(
-            patch, Phase.FAILED, "exclusive: true requires 'cluster' to be set"
+            patch,
+            Phase.FAILED,
+            "exclusive: true requires either 'cluster' or 'clusterPool' to be set",
         )
         return
 
@@ -162,7 +175,7 @@ def on_create(spec, name, namespace, status, patch, body):
             set_terminal_phase(patch, Phase.FAILED, f"Cluster '{cluster}' not found")
             return
 
-    if exclusive:
+    if exclusive and cluster:
         patch.meta.setdefault("labels", {})[LABEL_EXCLUSIVE_CLUSTER] = cluster
 
     if lock_only:
@@ -404,11 +417,18 @@ def _pending_status(
     wl_message: str,
     cluster: str | None,
     exclusive: bool,
+    cluster_pool: str | None = None,
     locker: str | None = None,
 ) -> tuple[str, str]:
     """Return (user_message, log_message) with cluster-slot context when applicable."""
     if not wl_message:
         return "Waiting for Kueue admission", "Workload pending admission"
+
+    if cluster_pool:
+        return (
+            f"Waiting for admission in cluster pool {cluster_pool}. {wl_message}",
+            "Workload pending admission in cluster pool",
+        )
 
     is_slot_issue = CLUSTER_SLOT_RESOURCE in wl_message
 
@@ -454,6 +474,7 @@ def reconcile_pending(spec, name, status, patch, body):
         return
 
     conditions = list(status.get("conditions") or [])
+    cluster_pool = spec.get("clusterPool")
 
     if not KueueClient.is_admitted(wl):
         wl_reason, wl_message = KueueClient.get_pending_message(wl)
@@ -465,7 +486,8 @@ def reconcile_pending(spec, name, status, patch, body):
             wl_message,
             cluster,
             spec["exclusive"],
-            locker,
+            cluster_pool=cluster_pool,
+            locker=locker,
         )
         if status.get("message") != new_msg:
             patch.status["message"] = new_msg
@@ -481,25 +503,30 @@ def reconcile_pending(spec, name, status, patch, body):
         return
 
     # --- Workload admitted ---
-    assigned_cluster = KueueClient.get_assigned_flavor(wl)
+    assigned_cluster = KueueClient.get_assigned_flavor(wl, pooled=bool(cluster_pool))
     if not assigned_cluster:
-        set_terminal_phase(
-            patch, Phase.FAILED, "Workload admitted but no flavor assigned"
+        message = (
+            f"Workload admission did not assign one member of cluster pool {cluster_pool!r}"
+            if cluster_pool
+            else "Workload admitted but no flavor assigned"
         )
+        set_terminal_phase(patch, Phase.FAILED, message)
         set_condition(
             patch,
             conditions,
             COND_WORKLOAD_ADMITTED,
             "False",
             "NoFlavorAssigned",
-            "Workload was admitted but no ResourceFlavor was assigned",
+            message,
         )
         ctx.kueue.delete_workload(name)
-        logger.error("Job %s: admitted without assigned flavor", name)
+        logger.error("Invalid Kueue admission for job %s: %s", name, message)
         return
 
     patch.status["phase"] = Phase.ADMITTED
     patch.status["cluster"] = assigned_cluster
+    if cluster_pool and spec["exclusive"]:
+        patch.meta.setdefault("labels", {})[LABEL_EXCLUSIVE_CLUSTER] = assigned_cluster
     patch.status["message"] = (
         f"Workload admitted, assigned to cluster {assigned_cluster}"
     )
