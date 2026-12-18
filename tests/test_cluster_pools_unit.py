@@ -256,6 +256,19 @@ def test_pooled_admission_locks_only_one_member(
         assert released == ["pool-job"]
 
 
+def test_primary_and_pool_start_pinned_to_the_primary(pool_kueue) -> None:
+    workload = pool_kueue.create_workload(
+        name="pool-job",
+        gpu_type="h200",
+        gpu_count=8,
+        cluster="hera",
+        cluster_pool="rhaiis-cpt-pool",
+    )
+    pod_spec = workload["spec"]["podSets"][0]["template"]["spec"]
+    assert pod_spec["nodeSelector"] == {"fournos.dev/cluster": "hera"}
+    assert "affinity" not in pod_spec
+
+
 def test_pinned_admission_uses_the_cluster_slot_flavor() -> None:
     workload = {
         "status": {
@@ -268,21 +281,6 @@ def test_pinned_admission_uses_the_cluster_slot_flavor() -> None:
     }
 
     assert KueueClient.get_assigned_flavor(workload) == "hera"
-
-
-def test_cluster_pool_and_specific_cluster_are_mutually_exclusive() -> None:
-    api = FakeK8sClient()
-
-    with pytest.raises(ValueError, match="mutually exclusive"):
-        KueueClient(api).create_workload(
-            name="pool-job",
-            gpu_type="h200",
-            gpu_count=8,
-            cluster="cluster-a",
-            cluster_pool="h200-pool",
-        )
-
-    assert api.body is None
 
 
 def test_exclusive_cluster_pool_job_enters_resolving_without_pinning_a_cluster(

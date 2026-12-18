@@ -78,8 +78,8 @@ oc delete FournosJob -n $FOURNOS_WORKLOAD_NAMESPACE <name>      # cleanup
 |---|---|---|
 | `spec.executionEngine` | yes | Execution engine configuration. The single top-level key is the engine name (e.g. `forge`); its value is opaque engine-specific config passed through as-is. |
 | `spec.env` | no | Environment variables available to the execution engine (read from the FournosJob spec via K8s API) |
-| `spec.cluster` | \* | Pin to one specific cluster (Kueue ResourceFlavor). Mutually exclusive with `spec.clusterPool`. Since `exclusive` defaults to `true`, this also locks the cluster — set `exclusive: false` for shared access. |
-| `spec.clusterPool` | \* | Select a preconfigured pool of clusters. Hardware, when requested, limits the eligible members. Mutually exclusive with `spec.cluster`. Kueue must fit the complete GPU request on one cluster; it never combines quota across pool members. |
+| `spec.cluster` | \* | Pin to one cluster (Kueue ResourceFlavor). With `spec.clusterPool`, this is the primary target and the pool supplies fallback targets. |
+| `spec.clusterPool` | \* | Select a preconfigured pool of clusters. Kueue fits the complete resource request on one eligible member. With `spec.cluster`, the pool can be used before quota reservation when the primary's configured slot quota is zero. |
 | `spec.hardware.gpuType` | \* | Short GPU model name — e.g. `a100`, `h200`. The operator prepends the `FOURNOS_GPU_RESOURCE_PREFIX` (default `fournos/gpu-`) automatically, so do **not** include the full resource path. |
 | `spec.hardware.gpuCount` | with gpuType | Number of GPUs (minimum 1) |
 | `spec.owner` | no | Team or individual that owns this job |
@@ -105,13 +105,11 @@ scheduling. Hardware specifications are handled as follows:
   run on hub cluster resources without Kueue scheduling.
 Every job passes through the Resolving phase where the execution engine
 populates `spec.hardware` (if not already set) and `spec.secretRefs` directly
-on the FournosJob. Since `exclusive` defaults to `true`, a job with
-`spec.cluster` locks that cluster, while a job with `spec.clusterPool` locks the one
-pool member selected by Kueue — including jobs that also specify
-`spec.hardware`. Set `exclusive: false` for shared access. Jobs that request GPUs
-through Kueue must set `spec.cluster` or `spec.clusterPool`, including when the
-execution engine supplies `spec.hardware`. Shared jobs that request only
-cluster slots can omit both placement fields.
+on the FournosJob. An exclusive job locks the cluster assigned by Kueue, including
+pool and fallback assignments. Set `exclusive: false` for shared access. Jobs
+that request GPUs through Kueue must set `spec.cluster` or `spec.clusterPool`,
+including when the execution engine supplies `spec.hardware`. Shared jobs that
+request only cluster slots can omit both placement fields.
 
 ### Status
 
@@ -377,11 +375,11 @@ oc label resourceflavor hera zeus fournos.dev/cluster-pool=rhaiis-cpt-pool --ove
 Make sure both flavors are in the ClusterQueue referenced by the test
 namespace's LocalQueue. Keep GPU resources and `fournos/cluster-slot` in the
 same resource group, with separate quotas for each cluster. Fournos records
-the labeled members in each new Workload. A pool-only GPU job fails resolution
-if no member has positive configured quota for that GPU type in the
-ClusterQueue. A pool with no labeled members also fails resolution. Kueue checks
-available quota at admission, so a compatible job stays pending while its GPU
-or slot quota is unavailable. Membership changes apply to newly created Workloads.
+the labeled members when it creates a pool-only Workload. A pool-only GPU job
+fails resolution if no member has positive configured quota for that GPU type
+in the ClusterQueue. A pool-only job with no labeled members also fails
+resolution. Kueue checks available quota at admission, so a compatible job
+stays pending while its GPU or slot quota is unavailable.
 
 For an 8-GPU test, set:
 
@@ -402,6 +400,16 @@ that same cluster.
 For an exclusive run without GPUs, omit `hardware` and use `exclusive: true`
 with the pool. Use a project whose resolver does not add GPU requirements.
 Kueue reserves the slots on the selected member.
+
+To opt into fallback from a primary cluster, set both `cluster: hera` and
+`clusterPool: rhaiis-cpt-pool`. The job waits on Hera while its configured slot
+quota is positive, even when every slot is in use. Setting Hera's configured
+`fournos/cluster-slot` quota explicitly to zero for maintenance or quarantine
+allows Kueue to consider other eligible pool members before quota is reserved.
+If none are eligible, the job stays pending and Fournos checks again on the next
+reconcile. Restoring the primary's quota returns an unreserved Workload to Hera.
+Once Kueue reserves quota, the current placement is binding. Lock-only jobs
+use a single cluster.
 
 ### Deploying the execution engine workflow configuration
 

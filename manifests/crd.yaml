@@ -78,8 +78,9 @@ spec:
                 cluster:
                   type: string
                   description: >-
-                    Pin this job to one target cluster. Mutually exclusive with
-                    clusterPool.
+                    Pin this job to one target cluster. With clusterPool, this
+                    is the primary target and the job can use the pool before
+                    quota reservation when the primary's configured slot quota is zero.
                 clusterPool:
                   type: string
                   maxLength: 63
@@ -88,9 +89,10 @@ spec:
                     Select a preconfigured pool of clusters. If hardware is set,
                     only members supporting the requested GPU type are eligible.
                     Pool membership is configured on Kueue ResourceFlavors.
-                    Kueue admits the whole GPU request on one cluster; it does
-                    not combine quota across clusters. Mutually exclusive with
-                    cluster.
+                    Kueue admits the whole GPU request on one cluster.
+                    With cluster, the pool supplies fallback targets before Kueue
+                    reserves quota and only when the primary's configured slot
+                    quota is set to zero.
                 hardware:
                   type: object
                   description: >-
