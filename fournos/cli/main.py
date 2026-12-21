@@ -67,8 +67,12 @@ def _context_namespace(kubeconfig: str | None) -> str:
 def _build_invocation(args: argparse.Namespace) -> Invocation:
     config = _load_config_file(Path(args.config))
     kubeconfig_flag = args.kubeconfig
+    config_file_kubeconfig = config.get("kubeconfig")
     default_kubeconfig = os.environ.get("KUBECONFIG") or str(
         Path.home() / ".kube" / "config"
+    )
+    resolved_kubeconfig = (
+        kubeconfig_flag or config_file_kubeconfig or default_kubeconfig
     )
     return Invocation(
         owner_flag=args.owner,
@@ -78,9 +82,9 @@ def _build_invocation(args: argparse.Namespace) -> Invocation:
         namespace_flag=args.namespace,
         config_file_namespace=config.get("namespace"),
         env_namespace=os.environ.get("FOURNOS_WORKLOAD_NAMESPACE"),
-        context_namespace=_context_namespace(kubeconfig_flag or default_kubeconfig),
+        context_namespace=_context_namespace(resolved_kubeconfig),
         kubeconfig_flag=kubeconfig_flag,
-        config_file_kubeconfig=config.get("kubeconfig"),
+        config_file_kubeconfig=config_file_kubeconfig,
         default_kubeconfig=default_kubeconfig,
     )
 
@@ -330,18 +334,30 @@ def _fail(failure: CommandFailed) -> int:
 # -- wiring --------------------------------------------------------------------
 
 
-def _add_common_flags(parser: argparse.ArgumentParser) -> None:
+def _add_common_flags(parser: argparse.ArgumentParser, top_level: bool = False) -> None:
+    """Common flags, accepted both before and after the subcommand (like oc).
+
+    The top-level parser owns the defaults; subparsers re-declare the flags
+    with default=SUPPRESS so a flag parsed before the subcommand isn't
+    clobbered by the subparser's own defaults.
+    """
+    default = None if top_level else argparse.SUPPRESS
     parser.add_argument(
         "--owner",
+        default=default,
         help="job owner to filter by (default: your jobs; --all lists everyone's)",
     )
-    parser.add_argument("-n", "--namespace", help="namespace to look in")
     parser.add_argument(
-        "--kubeconfig", help="kubeconfig file to use (default: $KUBECONFIG)"
+        "-n", "--namespace", default=default, help="namespace to look in"
+    )
+    parser.add_argument(
+        "--kubeconfig",
+        default=default,
+        help="kubeconfig file to use (default: config file, then $KUBECONFIG)",
     )
     parser.add_argument(
         "--config",
-        default=str(DEFAULT_CONFIG_FILE),
+        default=str(DEFAULT_CONFIG_FILE) if top_level else default,
         help=f"config file (default: {DEFAULT_CONFIG_FILE})",
     )
 
@@ -350,6 +366,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="fournos", description=__doc__.splitlines()[0]
     )
+    _add_common_flags(parser, top_level=True)
     sub = parser.add_subparsers(dest="command", required=True)
 
     get = sub.add_parser("get", help="list jobs or pods")
