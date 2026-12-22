@@ -7,13 +7,15 @@
   fournos terminate FJOB
   fournos delete FJOB [--yes]
 
-FJOB arguments accept a bare name or a ``fjob/name`` prefix.
+FJOB arguments accept a bare name or a ``fjob/name`` prefix; ``logs`` also
+accepts ``pod/<name>`` to stream one pod directly.
 """
 
 from __future__ import annotations
 
 import argparse
 import getpass
+import json
 import os
 import sys
 import time
@@ -21,6 +23,8 @@ from datetime import timedelta
 from pathlib import Path
 
 import yaml
+from kubernetes.client import ApiException
+from kubernetes.config import ConfigException
 
 from fournos.cli.cluster import KubeClusterClient
 from fournos.cli.commands import (
@@ -31,9 +35,15 @@ from fournos.cli.commands import (
     open_log_stream,
     request_deletion,
     request_shutdown,
+    resolve_fjob_name,
 )
 from fournos.cli.invocation import Invocation
-from fournos.cli.model import CommandFailed, ConfirmationPrompt, LogStream
+from fournos.cli.model import (
+    CommandFailed,
+    ConfirmationPrompt,
+    FailureReason,
+    LogStream,
+)
 from fournos.core.constants import Shutdown
 
 DEFAULT_CONFIG_FILE = Path.home() / ".config" / "fournos" / "fournos-cli.yaml"
@@ -87,13 +97,6 @@ def _build_invocation(args: argparse.Namespace) -> Invocation:
         config_file_kubeconfig=config_file_kubeconfig,
         default_kubeconfig=default_kubeconfig,
     )
-
-
-def _fjob_name(raw: str) -> str:
-    for prefix in ("fjob/", "fjobs/", "fj/"):
-        if raw.startswith(prefix):
-            return raw[len(prefix) :]
-    return raw
 
 
 # -- output --------------------------------------------------------------------
@@ -183,7 +186,9 @@ def _run_get_fjobs(args) -> int:
 
     if args.fjob:
         # single-job get: no owner filtering, mirrors `oc get fjob <name>`
-        name = _fjob_name(args.fjob)
+        name = resolve_fjob_name(invocation, args.fjob)
+        if isinstance(name, CommandFailed):
+            return _fail(name)
 
         def refresh() -> int:
             row = get_fjob_row(cluster, invocation, name)
@@ -214,7 +219,11 @@ def _run_get_fjobs(args) -> int:
 def _run_get_pods(args) -> int:
     invocation = _build_invocation(args)
     cluster = KubeClusterClient(invocation.resolved_kubeconfig)
-    fjob = _fjob_name(args.fjob) if args.fjob else None
+    fjob: str | None = None
+    if args.fjob:
+        fjob = resolve_fjob_name(invocation, args.fjob)
+        if isinstance(fjob, CommandFailed):
+            return _fail(fjob)
 
     def refresh() -> int:
         rows = list_pod_rows(
@@ -243,14 +252,14 @@ def _run_logs(args) -> int:
     stream = open_log_stream(
         cluster,
         invocation,
-        _fjob_name(args.fjob),
+        args.fjob,
         pod_name=args.container,
         follow=args.follow,
     )
     if isinstance(stream, CommandFailed):
         return _fail(stream)
     assert isinstance(stream, LogStream)
-    if len(stream.offered_pods) > 1:
+    if stream.job is not None and len(stream.offered_pods) > 1:
         print(
             f"{len(stream.offered_pods)} running pods for {stream.job.name}, "
             f"streaming {stream.pod.name} (newest first: "
@@ -272,25 +281,28 @@ def _stream_logs(cluster: KubeClusterClient, stream: LogStream) -> None:
                 sys.stdout.flush()
         else:
             sys.stdout.write(response.read().decode(errors="replace"))
-    except BrokenPipeError:
+    except (BrokenPipeError, KeyboardInterrupt):
+        # Ctrl+C while streaming is the normal way to leave `logs -f`
         pass
 
 
 def _run_shutdown(args, mode: Shutdown) -> int:
     invocation = _build_invocation(args)
     cluster = KubeClusterClient(invocation.resolved_kubeconfig)
-    result = request_shutdown(
-        cluster, invocation, _fjob_name(args.fjob), mode, assume_yes=args.yes
-    )
+    name = resolve_fjob_name(invocation, args.fjob)
+    if isinstance(name, CommandFailed):
+        return _fail(name)
+    result = request_shutdown(cluster, invocation, name, mode, assume_yes=args.yes)
     return _handle_mutation_result(cluster, result)
 
 
 def _run_delete(args) -> int:
     invocation = _build_invocation(args)
     cluster = KubeClusterClient(invocation.resolved_kubeconfig)
-    result = request_deletion(
-        cluster, invocation, _fjob_name(args.fjob), assume_yes=args.yes
-    )
+    name = resolve_fjob_name(invocation, args.fjob)
+    if isinstance(name, CommandFailed):
+        return _fail(name)
+    result = request_deletion(cluster, invocation, name, assume_yes=args.yes)
     return _handle_mutation_result(cluster, result)
 
 
@@ -403,9 +415,17 @@ def build_parser() -> argparse.ArgumentParser:
     pods.set_defaults(func=_run_get_pods)
 
     logs = sub.add_parser("logs", help="stream logs of a job's active pod")
-    logs.add_argument("fjob", help="FournosJob name (fjob/name or bare name)")
     logs.add_argument(
-        "-C", "--container", dest="container", help="pod name to stream (see get pods)"
+        "fjob",
+        help="FournosJob name (fjob/name or bare name), or pod/<name> to "
+        "stream one pod directly",
+    )
+    logs.add_argument(
+        "-C",
+        "--container",
+        dest="container",
+        help="pod name to stream; only with an fjob name, not pod/<name> "
+        "(see get pods)",
     )
     logs.add_argument(
         "-f", "--follow", action="store_true", help="follow the log stream"
@@ -436,9 +456,39 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def _api_message(exc: ApiException) -> str:
+    try:
+        return str(json.loads(exc.body).get("message")) or f"{exc.status} {exc.reason}"
+    except (ValueError, TypeError, AttributeError):
+        return f"{exc.status} {exc.reason}"
+
+
+def _api_error(args: argparse.Namespace, exc: ApiException) -> int:
+    """A rejected (403) or failed cluster request — one line, no traceback."""
+    invocation = _build_invocation(args)
+    reason = (
+        FailureReason.FORBIDDEN if exc.status == 403 else FailureReason.CLUSTER_ERROR
+    )
+    return _fail(CommandFailed(invocation, reason, hint=_api_message(exc)))
+
+
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
-    return args.func(args)
+    try:
+        return args.func(args)
+    except KeyboardInterrupt:
+        return 130
+    except ApiException as exc:
+        return _api_error(args, exc)
+    except ConfigException as exc:
+        invocation = _build_invocation(args)
+        return _fail(
+            CommandFailed(
+                invocation,
+                FailureReason.CLUSTER_ERROR,
+                hint=f"could not load kubeconfig: {exc}",
+            )
+        )
 
 
 if __name__ == "__main__":

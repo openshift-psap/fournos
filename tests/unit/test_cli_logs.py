@@ -8,6 +8,7 @@ from datetime import UTC, datetime, timedelta
 
 from fournos.cli import CommandFailed, FailureReason, LogStream, PodPhase
 from fournos.cli.commands import open_log_stream
+from fournos.cli.main import _stream_logs
 from tests.unit.fakes import FakeCluster, make_fjob, make_invocation, make_pod
 
 
@@ -97,3 +98,69 @@ class TestStreamJobLogs:
         # LogStreamPodBelongsToJob: pod.job_name = stream.job.name and pod in offered
         assert stream.pod.job_name == stream.job.name
         assert stream.pod in stream.offered_pods
+
+
+class TestStreamPodLogs:
+    """logs pod/<name> — specs/fournos-cli.allium rule StreamPodLogs: the
+    stream opens directly on the named pod, no FournosJob lookup."""
+
+    def test_streams_named_pod_directly(self):
+        # any phase: a terminated pod's logs are still readable
+        pod = make_pod(
+            "job-a-pod",
+            job_name="job-a",
+            status=PodPhase.SUCCEEDED,
+            started_at=_started(60),
+        )
+        cluster = FakeCluster(fjobs=[make_fjob("job-a")], pods=[pod])
+        stream = open_log_stream(cluster, make_invocation(), "pod/job-a-pod")
+        assert isinstance(stream, LogStream)
+        assert stream.job is None
+        assert stream.pod is pod
+        assert stream.offered_pods == [pod]
+
+    def test_unknown_pod_fails_with_hint(self):
+        pod = make_pod("job-a-pod", job_name="job-a")
+        cluster = FakeCluster(fjobs=[make_fjob("job-a")], pods=[pod])
+        result = open_log_stream(cluster, make_invocation(), "pod/no-such-pod")
+        assert isinstance(result, CommandFailed)
+        assert result.reason is FailureReason.POD_NOT_FOUND
+        assert "no-such-pod" in (result.hint or "")
+
+    def test_pod_prefix_with_container_flag_fails(self):
+        pod = make_pod("job-a-pod", job_name="job-a")
+        cluster = FakeCluster(fjobs=[make_fjob("job-a")], pods=[pod])
+        result = open_log_stream(
+            cluster, make_invocation(), "pod/job-a-pod", pod_name="job-a-pod"
+        )
+        assert isinstance(result, CommandFailed)
+        assert result.reason is FailureReason.INVALID_NAME
+
+    def test_unknown_prefix_fails_before_reaching_the_cluster(self):
+        cluster = FakeCluster()
+        result = open_log_stream(cluster, make_invocation(), "deploy/job-a")
+        assert isinstance(result, CommandFailed)
+        assert result.reason is FailureReason.INVALID_NAME
+        assert cluster.calls == []
+
+
+class TestCtrlCWhileStreaming:
+    def test_keyboard_interrupt_exits_cleanly(self, capsys):
+        """Ctrl+C is the normal way to leave `logs -f`; it must not dump
+        a traceback like the watch loop (which catches it since day one)."""
+        pod = make_pod("job-a-pod", job_name="job-a", started_at=_started(5))
+
+        class InterruptedResponse:
+            def stream(self):
+                yield b"partial output\n"
+                raise KeyboardInterrupt
+
+        class StreamingCluster(FakeCluster):
+            def read_pod_logs(self, namespace, name, *, follow=False):
+                return InterruptedResponse()
+
+        cluster = StreamingCluster(fjobs=[make_fjob("job-a")], pods=[pod])
+        stream = open_log_stream(cluster, make_invocation(), "job-a", follow=True)
+
+        _stream_logs(cluster, stream)  # must not propagate KeyboardInterrupt
+        assert "partial output" in capsys.readouterr().out

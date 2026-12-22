@@ -33,6 +33,9 @@ class FailureReason(StrEnum):
     FJOB_NOT_FOUND = "fjob-not-found"
     NO_RUNNING_POD = "no-running-pod"
     POD_NOT_FOUND = "pod-not-found"
+    INVALID_NAME = "invalid-name"
+    FORBIDDEN = "forbidden"
+    CLUSTER_ERROR = "cluster-error"
 
 
 class ConfirmationAction(StrEnum):
@@ -87,7 +90,7 @@ class ConfirmationPrompt:
 @dataclass
 class LogStream:
     invocation: Invocation
-    job: FJob
+    job: FJob | None
     offered_pods: list[ExecutionPod]
     pod: ExecutionPod
     follow: bool = False

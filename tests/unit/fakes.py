@@ -96,6 +96,17 @@ class FakeCluster:
         job = self._fjobs.get(name)
         return job if job is not None and job.namespace == namespace else None
 
+    def get_pod(self, namespace: str, name: str) -> ExecutionPod | None:
+        self.calls.append(("get_pod", namespace, name))
+        return next(
+            (
+                pod
+                for pod in self._pods
+                if pod.namespace == namespace and pod.name == name
+            ),
+            None,
+        )
+
     def set_shutdown(self, namespace: str, name: str, mode) -> FJob:
         job = self.get_fjob(namespace, name)
         if job is None:
