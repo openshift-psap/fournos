@@ -46,6 +46,8 @@ class ClusterClient(Protocol):
 
     def get_fjob(self, namespace: str, name: str) -> FJob | None: ...
 
+    def get_pod(self, namespace: str, name: str) -> ExecutionPod | None: ...
+
     def set_shutdown(self, namespace: str, name: str, mode: Shutdown) -> None: ...
 
     def delete_fjob(self, namespace: str, name: str) -> None: ...
@@ -158,6 +160,11 @@ class KubeClusterClient:
                 return None
             raise
         return self._map_fjob(cr)
+
+    def get_pod(self, namespace: str, name: str) -> ExecutionPod | None:
+        """Execution pod by name — any phase, label-selected (fournos pods only)."""
+        pods = self.list_pods(namespace, fjob_name=None)
+        return next((pod for pod in pods if pod.name == name), None)
 
     def set_shutdown(self, namespace: str, name: str, mode: Shutdown) -> None:
         self._custom_api().patch_namespaced_custom_object(

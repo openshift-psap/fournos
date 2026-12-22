@@ -5,8 +5,8 @@
 --        and pod lookup, log streaming, and lifecycle actions. The CLI is a
 --        replacement for `oc` for day-to-day interaction with FournosJobs.
 -- Includes: owner/namespace/kubeconfig resolution precedence; get fjobs
---        (all, by owner, single job); get pods; watch mode; logs; stop;
---        terminate; delete; confirmation flow
+--        (all, by owner, single job); get pods; watch mode; logs (addressed
+--        by fjob or by pod); stop; terminate; delete; confirmation flow
 -- Excludes: job submission (oc create -f remains the way to submit); edit;
 --        cluster-side labelling (cluster-resources.allium)
 -- Dependencies: cluster-resources.allium (FJob, ExecutionPod, owner labels)
@@ -22,9 +22,20 @@ enum FailureReason {
     | fjob_not_found
     | no_running_pod
     | pod_not_found
+    | invalid_name
+    | forbidden
+    | cluster_error
 }
 
 enum ConfirmationAction { shutdown | delete }
+
+-- invalid_name: a command argument of the form <prefix>/<name> whose prefix
+--   is not recognised (only fjob/, fj/, pod/ and a bare name are), or a
+--   pod/<name> given to a command that takes FournosJobs, or pod/<name>
+--   combined with -C in logs. The name never reaches the cluster.
+-- forbidden / cluster_error: cross-cutting — any command whose cluster
+--   request is rejected (403) or fails (any other API error) fails with
+--   these; the hint carries the server's message.
 
 ------------------------------------------------------------
 -- Entities and Variants
@@ -100,12 +111,15 @@ entity ConfirmationPrompt {
     warns_foreign_job: job.owner != invocation.resolved_owner
 }
 
--- A log stream opened on one pod of a FournosJob. The offered pods are the
--- running pods of the job, newest started first, printed before streaming;
--- the streamed pod is the offered first, or the one chosen with -C.
+-- A log stream opened on one pod. Addressed by FournosJob (fjob/<name> or a
+-- bare name): the offered pods are the running pods of the job, newest
+-- started first, printed before streaming; the streamed pod is the offered
+-- first, or the one chosen with -C. Or addressed by pod (pod/<name>): the
+-- stream opens directly on that pod — whatever its phase, a terminated pod's
+-- logs are still readable — and job stays null.
 entity LogStream {
     invocation: CliInvocation
-    job: cluster/FJob
+    job: cluster/FJob?
     offered_pods: List<cluster/ExecutionPod>
     pod: cluster/ExecutionPod
     follow: Boolean
@@ -265,6 +279,35 @@ rule StreamJobLogs {
         -- phase and the Tekton dashboard URL.
 }
 
+-- logs pod/<name> [-f]
+
+rule StreamPodLogs {
+    when: PodLogsRequested(invocation, pod_name, follow)
+    let pods = cluster/ExecutionPods where name = pod_name and namespace = invocation.resolved_namespace
+    ensures:
+        if pods.count = 0:
+            CommandFailed.created(
+                invocation: invocation,
+                reason: pod_not_found,
+                job: null,
+                hint: "no execution pod " + pod_name + " in namespace " + invocation.resolved_namespace
+            )
+        else:
+            LogStream.created(
+                invocation: invocation,
+                job: null,
+                offered_pods: pods,
+                pod: pods.first,
+                follow: follow
+            )
+    @guidance
+        -- Streams the named pod directly: no FournosJob lookup, no
+        -- running-only filter. The pod is found among the execution pods of
+        -- the namespace (labelled fournos.dev/job-name). -C never combines
+        -- with pod/<name> — the pod is already pinned; both given fails
+        -- with invalid_name before anything reaches the cluster.
+}
+
 -- stop / terminate fjob/<name> [--yes]
 
 rule RequestJobShutdown {
@@ -367,10 +410,17 @@ surface FournosCli {
         GetOneFJobRequested(operator, fjob_name)
         GetPodsRequested(operator, fjob_name?, all, owner_filter?, watch)
         JobLogsRequested(operator, fjob_name, pod_name?, follow)
+        PodLogsRequested(operator, pod_name, follow)
         JobShutdownRequested(operator, fjob_name, mode, assume_yes)
         JobDeletionRequested(operator, fjob_name, assume_yes)
         ConfirmationGiven(operator, prompt)
 }
+
+-- Name arguments carry a prefix: fjob/<name>, fj/<name>, pod/<name> (logs
+-- only) or a bare FournosJob name. Only `logs` accepts pod/<name>; any other
+-- command given one — or a prefix it does not know — fails with invalid_name
+-- before a request reaches the cluster, so a slash never lands in a
+-- cluster request.
 
 ------------------------------------------------------------
 -- Invariants
@@ -378,6 +428,7 @@ surface FournosCli {
 
 invariant LogStreamPodBelongsToJob {
     for stream in LogStreams:
-        stream.pod.job_name = stream.job.name
-        and stream.pod in stream.offered_pods
+        stream.pod in stream.offered_pods
+        and (stream.job = null
+             or stream.pod.job_name = stream.job.name)
 }

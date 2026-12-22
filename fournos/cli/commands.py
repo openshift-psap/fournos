@@ -49,6 +49,52 @@ def _resolve_owner_filter(
     return owner
 
 
+# -- name references -----------------------------------------------------------
+
+_FJOB_PREFIXES = ("fjob/", "fjobs/", "fj/")
+_POD_PREFIXES = ("pod/", "pods/")
+
+
+def parse_ref(raw: str) -> tuple[str, str]:
+    """Split a command argument into (kind, name).
+
+    kind is "fjob" (bare name or fjob/ prefix), "pod" (pod/ prefix) or
+    "invalid" (an unrecognised prefix — the slash must never reach a cluster
+    request: the API server would read it as a subresource and answer 403).
+    """
+    for prefix in _FJOB_PREFIXES:
+        if raw.startswith(prefix):
+            return "fjob", raw[len(prefix) :]
+    for prefix in _POD_PREFIXES:
+        if raw.startswith(prefix):
+            return "pod", raw[len(prefix) :]
+    if "/" in raw:
+        return "invalid", raw
+    return "fjob", raw
+
+
+def resolve_fjob_name(invocation: Invocation, raw: str) -> str | CommandFailed:
+    """Parse a name argument for commands that take FournosJobs.
+
+    Only `logs` accepts pod/<name>; anything else — or an unrecognised
+    prefix — fails with invalid_name before a request reaches the cluster.
+    """
+    kind, name = parse_ref(raw)
+    if kind == "fjob":
+        return name
+    if kind == "pod":
+        return CommandFailed(
+            invocation,
+            FailureReason.INVALID_NAME,
+            hint="pod/<name> is only supported by 'fournos logs'",
+        )
+    return CommandFailed(
+        invocation,
+        FailureReason.INVALID_NAME,
+        hint=f"unrecognised prefix in {raw!r} — use fjob/<name> or a bare name",
+    )
+
+
 # -- get fjobs -----------------------------------------------------------------
 
 
@@ -139,12 +185,46 @@ def _newest_first(pods: list[ExecutionPod]) -> list[ExecutionPod]:
 def open_log_stream(
     cluster: ClusterClient,
     invocation: Invocation,
-    name: str,
+    raw: str,
     *,
     pod_name: str | None = None,
     follow: bool = False,
 ) -> LogStream | CommandFailed:
     namespace = invocation.resolved_namespace
+    kind, name = parse_ref(raw)
+
+    # logs pod/<name>: stream that pod directly — no FournosJob lookup, no
+    # running-only filter (a terminated pod's logs are still readable).
+    if kind == "pod":
+        if pod_name is not None:
+            return CommandFailed(
+                invocation,
+                FailureReason.INVALID_NAME,
+                hint="pass either pod/<name> or -C <pod>, not both",
+            )
+        pod = cluster.get_pod(namespace, name)
+        if pod is None:
+            return CommandFailed(
+                invocation,
+                FailureReason.POD_NOT_FOUND,
+                hint=f"no execution pod named {name!r} in namespace {namespace!r}",
+            )
+        return LogStream(
+            invocation=invocation,
+            job=None,
+            offered_pods=[pod],
+            pod=pod,
+            follow=follow,
+        )
+
+    if kind == "invalid":
+        return CommandFailed(
+            invocation,
+            FailureReason.INVALID_NAME,
+            hint=f"unrecognised prefix in {raw!r} — use fjob/<name>, "
+            "pod/<name> or a bare name",
+        )
+
     job = cluster.get_fjob(namespace, name)
     if job is None:
         return CommandFailed(

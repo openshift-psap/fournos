@@ -9,13 +9,19 @@ from __future__ import annotations
 
 from pathlib import Path
 
+from kubernetes.client import ApiException
+
+from fournos.cli.commands import parse_ref, resolve_fjob_name
 from fournos.cli.main import (
     DEFAULT_CONFIG_FILE,
+    _api_error,
     _build_invocation,
-    _fjob_name,
     _load_config_file,
     build_parser,
 )
+from fournos.cli.model import CommandFailed, FailureReason
+
+from tests.unit.fakes import make_invocation
 
 
 def _write_kubeconfig(path: Path, namespace: str) -> None:
@@ -67,9 +73,67 @@ class TestParserSurface:
         assert args.all is False
 
     def test_fjob_prefix_is_stripped(self):
-        assert _fjob_name("fjob/myjob") == "myjob"
-        assert _fjob_name("fj/myjob") == "myjob"
-        assert _fjob_name("myjob") == "myjob"
+        assert parse_ref("fjob/myjob") == ("fjob", "myjob")
+        assert parse_ref("fjobs/myjob") == ("fjob", "myjob")
+        assert parse_ref("fj/myjob") == ("fjob", "myjob")
+        assert parse_ref("myjob") == ("fjob", "myjob")
+
+    def test_pod_prefix_is_recognised(self):
+        assert parse_ref("pod/my-pod") == ("pod", "my-pod")
+        assert parse_ref("pods/my-pod") == ("pod", "my-pod")
+
+    def test_unknown_prefix_is_invalid(self):
+        # a slash must never reach a cluster request: the API server reads
+        # it as a subresource and answers 403 instead of 404
+        assert parse_ref("deploy/myjob") == ("invalid", "deploy/myjob")
+        assert parse_ref("fjob/") == ("fjob", "")
+
+
+class TestFjobNameResolution:
+    def test_bare_and_prefixed_names_resolve(self):
+        inv = make_invocation()
+        assert resolve_fjob_name(inv, "job-a") == "job-a"
+        assert resolve_fjob_name(inv, "fjob/job-a") == "job-a"
+
+    def test_pod_ref_is_rejected_outside_logs(self):
+        inv = make_invocation()
+        result = resolve_fjob_name(inv, "pod/my-pod")
+        assert isinstance(result, CommandFailed)
+        assert result.reason is FailureReason.INVALID_NAME
+        assert "logs" in (result.hint or "")
+
+    def test_unknown_prefix_is_rejected(self):
+        inv = make_invocation()
+        result = resolve_fjob_name(inv, "deploy/myjob")
+        assert isinstance(result, CommandFailed)
+        assert result.reason is FailureReason.INVALID_NAME
+
+
+class TestApiErrorHandling:
+    """A rejected (403) or failed cluster request — one line, no traceback."""
+
+    @staticmethod
+    def _args():
+        return build_parser().parse_args(["get", "fjobs"])
+
+    def test_forbidden_prints_one_line_with_server_message(self, capsys):
+        exc = ApiException(
+            status=403,
+            reason="Forbidden",
+            body='{"kind":"Status","status":"Failure","message":"fournosjobs.fournos.dev is forbidden: User \\"u\\" cannot list resource in the namespace \\"ns\\""}',
+        )
+        code = _api_error(self._args(), exc)
+        assert code == 1
+        err = capsys.readouterr().err
+        assert "error: forbidden" in err
+        assert "cannot list resource" in err
+        assert "Traceback" not in err
+
+    def test_other_api_error_is_cluster_error(self, capsys):
+        exc = ApiException(status=500, reason="Internal Server Error")
+        code = _api_error(self._args(), exc)
+        assert code == 1
+        assert "error: cluster error" in capsys.readouterr().err
 
     def test_common_flags_accepted_before_subcommand(self):
         args = build_parser().parse_args(
